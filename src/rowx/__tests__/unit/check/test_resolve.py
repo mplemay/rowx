@@ -616,3 +616,65 @@ def test_attrs_annotation_metadata_strings_are_ignored_behind_aliases(
         f"{imports}\n@attrs.define\nclass Row:\n    date: int = attrs.field()\n    other: {annotation}",
     )
     assert "named in an annotation" not in (result.diagnostic.message if result.diagnostic else "")
+
+
+def test_attrs_rejects_field_reference_in_annotated_metadata(tmp_path: Path) -> None:
+    result = _resolve_attrs(
+        tmp_path,
+        "from typing import Annotated\n@attrs.define\nclass Row:\n    a: int = attrs.field()\n"
+        "    b: Annotated[int, a.default(lambda s: 1)] = 0",
+    )
+    assert result.row_type is None
+    assert result.diagnostic is not None
+    assert "may only be referenced by its declaration" in result.diagnostic.message
+
+
+def test_attrs_rejects_reflection_in_annotated_metadata(tmp_path: Path) -> None:
+    result = _resolve_attrs(
+        tmp_path,
+        "from typing import Annotated\n@attrs.define\nclass Row:\n    a: Annotated[int, locals()]",
+    )
+    assert result.row_type is None
+    assert result.diagnostic is not None
+    assert "reflects on its class namespace" in result.diagnostic.message
+
+
+def test_attrs_allows_plain_annotated_metadata(tmp_path: Path) -> None:
+    result = _resolve_attrs(
+        tmp_path, "from typing import Annotated\n@attrs.define\nclass Row:\n    a: Annotated[int, 'sql column', 3]"
+    )
+    assert result.diagnostic is None
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["F", "attrs.field(default=F)", "K.V", "math.pi"],
+)
+def test_attrs_still_rejects_defaults_that_may_be_a_factory_or_unknown(tmp_path: Path, value: str) -> None:
+    result = _resolve_attrs(
+        tmp_path,
+        f"import math\nF = attrs.Factory(list)\nclass K:\n    V = 1\n@attrs.define\nclass Row:\n    x: int = {value}",
+    )
+    assert result.row_type is None
+    assert result.diagnostic is not None
+    assert "dynamic default" in result.diagnostic.message
+
+
+@pytest.mark.parametrize("base", ["enum.Enum", "enum.IntEnum", "enum.StrEnum", "Base"])
+def test_attrs_accepts_enum_member_defaults(tmp_path: Path, base: str) -> None:
+    result = _resolve_attrs(
+        tmp_path,
+        f"import enum\nclass Base(enum.Enum): pass\nclass Color({base}):\n    RED = 1\n"
+        "@attrs.define\nclass Row:\n    x: int = Color.RED",
+    )
+    assert result.diagnostic is None
+    assert result.row_type is not None
+    assert not result.row_type.fields[0].required
+
+
+def test_attrs_default_from_another_module_constant(tmp_path: Path) -> None:
+    (tmp_path / "limits.py").write_text("LIMIT = 5\n")
+    result = _resolve_attrs(tmp_path, "from limits import LIMIT\n@attrs.define\nclass Row:\n    x: int = LIMIT")
+    assert result.diagnostic is None
+    assert result.row_type is not None
+    assert not result.row_type.fields[0].required

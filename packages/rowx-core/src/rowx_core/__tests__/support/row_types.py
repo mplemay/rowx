@@ -265,6 +265,36 @@ ATTRS_ROWS: Final[list[Row]] = [
         "ok",
     ),
     (
+        "LIMIT = 5\n@attrs.define\nclass T:\n    x: int = LIMIT",
+        ("named", "validator", "by_name", (("x", ("x",), False, False),)),
+        "ok",
+    ),
+    (
+        "LIMIT = 5\nLIMIT_ALIAS = LIMIT\n@attrs.define\nclass T:\n    x: int = attrs.field(default=LIMIT_ALIAS)",
+        ("named", "validator", "by_name", (("x", ("x",), False, False),)),
+        "ok",
+    ),
+    (
+        "NO_DEFAULT = attrs.NOTHING\n@attrs.define\nclass T:\n    x: int = NO_DEFAULT",
+        ("named", "validator", "by_name", (("x", ("x",), False, True),)),
+        "ok",
+    ),
+    (
+        "NO_DEFAULT = attrs.NOTHING\n@attrs.define\nclass T:\n    x: int = attrs.field(default=NO_DEFAULT)",
+        ("named", "validator", "by_name", (("x", ("x",), False, True),)),
+        "ok",
+    ),
+    (
+        "import enum\nclass Color(enum.StrEnum):\n    RED = 'r'\n@attrs.define\nclass T:\n    x: str = Color.RED",
+        ("named", "validator", "by_name", (("x", ("x",), False, False),)),
+        "ok",
+    ),
+    (
+        "import enum\nclass Color(enum.StrEnum):\n    RED = 'r'\n@attrs.define\nclass T:\n    x: str = attrs.field(default=Color.RED)",
+        ("named", "validator", "by_name", (("x", ("x",), False, False),)),
+        "ok",
+    ),
+    (
         "from datetime import date\n@attrs.define\nclass T:\n    date: date",
         ("named", "validator", "by_name", (("date", ("date",), False, True),)),
         "ok",

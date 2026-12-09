@@ -20,6 +20,13 @@ if TYPE_CHECKING:
     from rowx.check.config import Config
 
 MAX_HOPS: Final[int] = 16
+ENUM_BASES: Final[frozenset[str]] = frozenset({
+    "enum.Enum",
+    "enum.IntEnum",
+    "enum.StrEnum",
+    "enum.Flag",
+    "enum.IntFlag",
+})
 REFLECTIVE_NAMES: Final[frozenset[str]] = frozenset({"locals", "vars", "exec", "eval"})
 REFLECTIVE_ATTRIBUTES: Final[frozenset[str]] = frozenset({"_getframe", "currentframe", "f_locals", *REFLECTIVE_NAMES})
 INIT_FILE: Final[str] = "__init__.py"
@@ -846,6 +853,43 @@ def _reject_annotation_uses(annotation: ast.expr, scope: _AnnotationScope) -> No
                 msg = f"attrs field `{item.id}` of `{klass.name}` is named in an annotation, which attrs resolves to the field"
                 raise _invalid(msg)
         pending.extend((child, quoted) for child in ast.iter_child_nodes(item))
+
+
+def _annotated_metadata(annotation: ast.expr, qualname: Callable[[ast.expr], str | None]) -> list[ast.expr]:
+    # the expressions after the first argument of every unquoted `Annotated[...]`
+    found: list[ast.expr] = []
+    pending: list[ast.AST] = [annotation]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, ast.Constant):
+            continue
+        if isinstance(item, ast.Subscript) and qualname(item.value) == "typing.Annotated":
+            args = item.slice.elts if isinstance(item.slice, ast.Tuple) else [item.slice]
+            found.extend(args[1:])
+            pending.extend(args[:1])
+            continue
+        pending.extend(ast.iter_child_nodes(item))
+    return found
+
+
+def _is_reflective(item: ast.AST) -> bool:
+    if isinstance(item, ast.Name):
+        return item.id in REFLECTIVE_NAMES and not isinstance(item.ctx, ast.Store)
+    return (
+        isinstance(item, ast.Attribute) and item.attr in REFLECTIVE_ATTRIBUTES and not isinstance(item.ctx, ast.Store)
+    )
+
+
+def _reject_rebinding(
+    item: ast.AST, node: ast.ClassDef, klass: _Class, declared: dict[str, ast.stmt], declaring: set[int]
+) -> None:
+    for name in _class_scope_bindings(item):
+        if name == "__slots__":
+            msg = f"`{klass.name}` assigns `__slots__` in an attrs class body"
+            raise _invalid(msg)
+        if id(item) not in declaring and _mangle(node.name, name) in declared:
+            msg = f"attrs field `{name}` of `{klass.name}` is rebound or shadowed in the class body"
+            raise _invalid(msg)
 
 
 def _class_scope_names(node: ast.ClassDef) -> set[str]:
@@ -2324,17 +2368,8 @@ class _Resolver:
         pending: list[ast.AST] = list(node.body)
         while pending:
             item = pending.pop()
-            for name in _class_scope_bindings(item):
-                if name == "__slots__":
-                    msg = f"`{klass.name}` assigns `__slots__` in an attrs class body"
-                    raise _invalid(msg)
-                if id(item) not in declaring and _mangle(node.name, name) in declared:
-                    msg = f"attrs field `{name}` of `{klass.name}` is rebound or shadowed in the class body"
-                    raise _invalid(msg)
-            reflective = (isinstance(item, ast.Name) and item.id in REFLECTIVE_NAMES) or (
-                isinstance(item, ast.Attribute) and item.attr in REFLECTIVE_ATTRIBUTES
-            )
-            if reflective and not isinstance(getattr(item, "ctx", None), ast.Store):
+            _reject_rebinding(item, node, klass, declared, declaring)
+            if _is_reflective(item):
                 msg = f"`{klass.name}` reflects on its class namespace, which can't be checked"
                 raise _invalid(msg)
             if (
@@ -2350,6 +2385,9 @@ class _Resolver:
                 raise _invalid(msg)
             if isinstance(item, ast.AnnAssign):
                 _reject_annotation_uses(item.annotation, scope)
+                # unquoted `Annotated` metadata runs while the class body does, so it is class-scope code too
+                if not scope.future:
+                    pending.extend(_annotated_metadata(item.annotation, scope.qualname))
                 children = [child for child in _class_scope_children(item) if child is not item.annotation]
             else:
                 children = _class_scope_children(item)
@@ -2399,9 +2437,40 @@ class _Resolver:
         try:
             ast.literal_eval(expr)
         except ValueError, TypeError, SyntaxError:
+            # `_attrs_default` only needs to tell `NOTHING` and `Factory` apart from a real default, so a module
+            # constant is followed to its value and an enum member is a default whatever its value is
+            if isinstance(expr, ast.Name | ast.Attribute):
+                target, target_module = self._unalias(expr, module)
+                if target is not expr:
+                    return self._attrs_default(target, target_module)
+                if self._attrs_enum_member(expr, module):
+                    return True
             msg = "an attrs field has a dynamic default"
             raise _invalid(msg) from None
         return True
+
+    def _attrs_enum_member(self, expr: ast.expr, module: _Module) -> bool:
+        if not isinstance(expr, ast.Attribute):
+            return False
+        try:
+            target = self._ref(expr.value, module)
+        except RejectError:
+            return False
+        return isinstance(target, _Class) and self._is_enum_class(target, 0)
+
+    def _is_enum_class(self, klass: _Class, depth: int) -> bool:
+        if depth > MAX_HOPS or not isinstance(klass.node, ast.ClassDef):
+            return False
+        for base in klass.node.bases:
+            if self._external_name(base, klass.module) in ENUM_BASES:
+                return True
+            try:
+                target = self._ref(base, klass.module)
+            except RejectError:
+                continue
+            if isinstance(target, _Class) and self._is_enum_class(target, depth + 1):
+                return True
+        return False
 
     # a pydantic dataclass field reads its `Field(...)` like a model's, and takes a base's default the same way
     def _pydantic_dataclass_field(
