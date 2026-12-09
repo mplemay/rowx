@@ -139,12 +139,12 @@ ATTRS_ROWS: Final[list[Row]] = [
     (
         "import attr\nfield_spec = attr.ib(default=1, alias='external')\n@attrs.define\nclass T:\n    value: int = field_spec",
         ("named", "validator", "by_name", (("value", ("external",), False, False),)),
-        "ok",
+        "invalid-row-type",
     ),
     (
         "spec = attrs.field(init=False, default=1)\n@attrs.define\nclass T:\n    visible: int = attrs.field()\n    hidden = spec",
         ("named", "validator", "by_name", (("visible", ("visible",), False, True),)),
-        "ok",
+        "invalid-row-type",
     ),
     (
         "@attrs.define\nclass T:\n    value: Annotated[int, 'metadata']",
