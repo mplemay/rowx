@@ -690,3 +690,67 @@ def test_attrs_mangled_class_local_annotation_name_is_rejected(tmp_path: Path, n
     assert result.row_type is None
     assert result.diagnostic is not None
     assert "which the class body binds" in result.diagnostic.message
+
+
+def test_attrs_mangled_class_local_name_in_field_option_is_rejected(tmp_path: Path) -> None:
+    result = _resolve_attrs(
+        tmp_path,
+        "def _Row__convert(v: int | None) -> str: return str(v)\n"
+        "@attrs.define\nclass Row:\n    @staticmethod\n    def __convert(v: str) -> str: return v\n"
+        "    x: str = attrs.field(converter=_Row__convert)",
+    )
+    assert result.row_type is None
+    assert result.diagnostic is not None
+    assert "class-local name" in result.diagnostic.message
+
+
+@pytest.mark.parametrize(
+    "annotation", ["'Annotated[int, a.default(lambda s: 42)]'", "list['Annotated[int, locals()]']"]
+)
+def test_attrs_rejects_references_in_quoted_annotated_metadata(tmp_path: Path, annotation: str) -> None:
+    result = _resolve_attrs(
+        tmp_path,
+        f"from typing import Annotated\n@attrs.define\nclass Row:\n    a: int = attrs.field()\n    b: {annotation} = 0",
+    )
+    assert result.row_type is None
+    assert result.diagnostic is not None
+
+
+def test_attrs_rejects_references_in_annotated_metadata_under_future_annotations(tmp_path: Path) -> None:
+    path = tmp_path / "case.py"
+    path.write_text(
+        "from __future__ import annotations\nimport attrs\nfrom typing import Annotated\nfrom rowx import query\n"
+        "@attrs.define\nclass Row:\n    a: int = attrs.field()\n    b: Annotated[int, a.default(lambda s: 42)] = 0\n"
+        'query[Row](t"select 1")\n'
+    )
+    [call] = discover_file(path).calls
+    result = resolve_row_type(ModuleGraph(), call, (tmp_path,))
+    assert result.row_type is None
+    assert result.diagnostic is not None
+    assert "may only be referenced by its declaration" in result.diagnostic.message
+
+
+@pytest.mark.parametrize(
+    ("body", "name"),
+    [
+        ("UNSET = enum.nonmember(attrs.NOTHING)", "UNSET"),
+        ("UNSET = enum.member(1)", "UNSET"),
+        ("def UNSET(self): pass", "UNSET"),
+        ("class UNSET: pass", "UNSET"),
+        ("UNSET = 1\n    UNSET = 2", "UNSET"),
+        ("UNSET = compute()", "UNSET"),
+        ("_ignore_ = ['UNSET']\n    UNSET = 1", "UNSET"),
+        ("_UNSET = 1", "_UNSET"),
+        ("__UNSET = 1", "__UNSET"),
+        ("_UNSET_ = 1", "_UNSET_"),
+    ],
+)
+def test_attrs_rejects_enum_names_that_are_not_plain_members(tmp_path: Path, body: str, name: str) -> None:
+    result = _resolve_attrs(
+        tmp_path,
+        f"import enum\ndef compute(): return 1\nclass D(enum.Enum):\n    {body}\n"
+        f"@attrs.define\nclass Row:\n    x: int = D.{name}",
+    )
+    assert result.row_type is None
+    assert result.diagnostic is not None
+    assert "dynamic default" in result.diagnostic.message

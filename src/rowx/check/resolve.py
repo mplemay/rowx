@@ -856,12 +856,16 @@ def _reject_annotation_uses(annotation: ast.expr, scope: _AnnotationScope) -> No
 
 
 def _annotated_metadata(annotation: ast.expr, qualname: Callable[[ast.expr], str | None]) -> list[ast.expr]:
-    # the expressions after the first argument of every unquoted `Annotated[...]`
+    # the expressions after the first argument of every `Annotated[...]`, in quoted annotations too
     found: list[ast.expr] = []
     pending: list[ast.AST] = [annotation]
     while pending:
         item = pending.pop()
         if isinstance(item, ast.Constant):
+            if isinstance(item.value, str) and (parsed := parse_expression(item.value)) is not None:
+                pending.append(parsed)
+            continue
+        if isinstance(item, ast.Subscript) and qualname(item.value) == "typing.Literal":
             continue
         if isinstance(item, ast.Subscript) and qualname(item.value) == "typing.Annotated":
             args = item.slice.elts if isinstance(item.slice, ast.Tuple) else [item.slice]
@@ -890,6 +894,16 @@ def _reject_rebinding(
         if id(item) not in declaring and _mangle(node.name, name) in declared:
             msg = f"attrs field `{name}` of `{klass.name}` is rebound or shadowed in the class body"
             raise _invalid(msg)
+
+
+def _class_scope_names_of(stmt: ast.stmt) -> set[str]:
+    names: set[str] = set()
+    pending: list[ast.AST] = [stmt]
+    while pending:
+        item = pending.pop()
+        names.update(_class_scope_bindings(item))
+        pending.extend(_class_scope_children(item))
+    return names
 
 
 def _class_scope_names(node: ast.ClassDef) -> set[str]:
@@ -2253,17 +2267,12 @@ class _Resolver:
         if not isinstance(klass.node, ast.ClassDef):
             return
         bound: set[str] = set()
-        pending: list[ast.AST] = []
         for member in klass.node.body:
             if member is stmt:
                 break
-            pending.append(member)
-        while pending:
-            item = pending.pop()
-            bound.update(_class_scope_bindings(item))
-            pending.extend(_class_scope_children(item))
+            bound.update(_mangle(klass.name, name) for name in _class_scope_names_of(member))
         for name in ast.walk(value):
-            if isinstance(name, ast.Name) and isinstance(name.ctx, ast.Load) and name.id in bound:
+            if isinstance(name, ast.Name) and isinstance(name.ctx, ast.Load) and _mangle(klass.name, name.id) in bound:
                 msg = f"`{klass.name}` refers to the class-local name `{name.id}` in a field declaration"
                 raise _invalid(msg)
 
@@ -2394,9 +2403,8 @@ class _Resolver:
                 raise _invalid(msg)
             if isinstance(item, ast.AnnAssign):
                 _reject_annotation_uses(item.annotation, scope)
-                # unquoted `Annotated` metadata runs while the class body does, so it is class-scope code too
-                if not scope.future:
-                    pending.extend(_annotated_metadata(item.annotation, scope.qualname))
+                # `Annotated` metadata is class-scope code, run now or when the annotation is evaluated later
+                pending.extend(_annotated_metadata(item.annotation, scope.qualname))
                 children = [child for child in _class_scope_children(item) if child is not item.annotation]
             else:
                 children = _class_scope_children(item)
@@ -2465,7 +2473,30 @@ class _Resolver:
             target = self._ref(expr.value, module)
         except RejectError:
             return False
-        return isinstance(target, _Class) and self._is_enum_class(target, 0)
+        if not (
+            isinstance(target, _Class) and isinstance(target.node, ast.ClassDef) and self._is_enum_class(target, 0)
+        ):
+            return False
+        return self._is_plain_member(target, target.node, expr.attr)
+
+    def _is_plain_member(self, klass: _Class, node: ast.ClassDef, name: str) -> bool:
+        # only a plain `NAME = literal` or `NAME = auto()` makes a member; `nonmember(...)`, `member(...)`, methods,
+        # `_ignore_` and underscore names do not
+        if name.startswith("_") or any("_ignore_" in _class_scope_names_of(item) for item in node.body):
+            return False
+        bindings = [item for item in node.body if name in _class_scope_names_of(item)]
+        if len(bindings) != 1 or not isinstance(bindings[0], ast.Assign):
+            return False
+        value = bindings[0].value
+        if isinstance(value, ast.Call):
+            return (
+                not value.args and not value.keywords and self._external_name(value.func, klass.module) == "enum.auto"
+            )
+        try:
+            ast.literal_eval(value)
+        except ValueError, TypeError, SyntaxError:
+            return False
+        return True
 
     def _is_enum_class(self, klass: _Class, depth: int) -> bool:
         if depth > MAX_HOPS or not isinstance(klass.node, ast.ClassDef):

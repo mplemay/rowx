@@ -600,6 +600,7 @@ class _AttrsInfo(Protocol):
     kw_only: bool
     type: object
     converter: object
+    inherited: bool
 
 
 def _attrs_constructor(t: type, infos: tuple[_AttrsInfo, ...], nothing: object) -> list[Spec]:
@@ -642,7 +643,11 @@ def _attrs_metadata(t: type, infos: tuple[_AttrsInfo, ...], hints: dict[str, obj
     for info in infos:
         if not info.init or info.name not in hints:
             continue
-        owner = declared.get(info.name, (t, None))[0]
+        owner, annotation = declared.get(info.name, (t, None))
+        # one declaration read twice: an annotation text evaluates to equal types, but metadata may not compare equal
+        text = annotation.__forward_arg__ if isinstance(annotation, ForwardRef) else annotation
+        if isinstance(text, str) and text == info.type and info.inherited == (owner is not t):
+            continue
         try:
             metadata_type = _subst(_resolve(owner, info.type, info.name), bindings.get(owner, {}))
         except NameError as err:

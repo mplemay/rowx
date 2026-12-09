@@ -424,6 +424,21 @@ ATTRS_ROWS: Final[list[Row]] = [
         "unresolved",
         "invalid-row-type",
     ),
+    (
+        "@attrs.define\nclass T:\n    x: 'Annotated[int, object()]'",
+        ("named", "validator", "by_name", (("x", ("x",), False, True),)),
+        "ok",
+    ),
+    (
+        "import enum\nclass D(enum.Enum):\n    UNSET = enum.nonmember(attrs.NOTHING)\n@attrs.define\nclass T:\n    x: int = D.UNSET",
+        ("named", "validator", "by_name", (("x", ("x",), False, True),)),
+        "invalid-row-type",
+    ),
+    (
+        "import enum\nclass D(enum.IntEnum):\n    ONE = enum.auto()\n@attrs.define\nclass T:\n    x: int = D.ONE",
+        ("named", "validator", "by_name", (("x", ("x",), False, False),)),
+        "ok",
+    ),
 ]
 
 ROWS: Final[list[Row]] = [
