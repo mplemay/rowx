@@ -560,3 +560,59 @@ def test_attrs_rejects_class_local_names_shadowing_module_names(tmp_path: Path, 
     assert result.row_type is None
     assert result.diagnostic is not None
     assert "class-local name `convert`" in result.diagnostic.message
+
+
+@pytest.mark.parametrize(
+    "setup",
+    [
+        "type T = str",
+        "T = str",
+        "from builtins import str as T",
+        "class T: pass",
+        "def T(): pass",
+    ],
+)
+@pytest.mark.parametrize("annotation", ["T", "'T'", "list[T]"])
+def test_attrs_rejects_annotations_naming_class_local_bindings(tmp_path: Path, setup: str, annotation: str) -> None:
+    result = _resolve_attrs(
+        tmp_path, f"type T = int | None\n@attrs.define\nclass Row:\n    {setup}\n    x: {annotation}"
+    )
+    assert result.row_type is None
+    assert result.diagnostic is not None
+    assert "which the class body binds" in result.diagnostic.message
+
+
+def test_attrs_rejects_annotation_naming_a_binding_made_after_it(tmp_path: Path) -> None:
+    result = _resolve_attrs(tmp_path, "type T = int | None\n@attrs.define\nclass Row:\n    x: T\n    type T = str")
+    assert result.row_type is None
+    assert result.diagnostic is not None
+    assert "which the class body binds" in result.diagnostic.message
+
+
+def test_attrs_resolves_module_alias_when_the_class_does_not_rebind_it(tmp_path: Path) -> None:
+    result = _resolve_attrs(tmp_path, "type T = int | None\n@attrs.define\nclass Row:\n    x: T")
+    assert result.diagnostic is None
+    assert result.row_type is not None
+    assert result.row_type.fields[0].elem.nullable
+
+
+@pytest.mark.parametrize(
+    ("imports", "annotation"),
+    [
+        ("from typing import Annotated as A", "A[int, 'date']"),
+        ("from typing_extensions import Annotated", "Annotated[int, 'date']"),
+        ("import typing", "typing.Annotated[int, 'date']"),
+        ("import typing as t", "t.Annotated[int, 'date']"),
+        ("from typing import Literal as L", "L['date']"),
+        ("from typing_extensions import Literal", "Literal['date']"),
+        ("import typing", "typing.Literal['date']"),
+    ],
+)
+def test_attrs_annotation_metadata_strings_are_ignored_behind_aliases(
+    tmp_path: Path, imports: str, annotation: str
+) -> None:
+    result = _resolve_attrs(
+        tmp_path,
+        f"{imports}\n@attrs.define\nclass Row:\n    date: int = attrs.field()\n    other: {annotation}",
+    )
+    assert "named in an annotation" not in (result.diagnostic.message if result.diagnostic else "")

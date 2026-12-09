@@ -13,7 +13,7 @@ from rowx.check.model import Diagnostic, QueryCall, Rule, Span
 from rowx.check.walk import literal_prefix, parse_expression
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Callable, Iterable
 
     from rowx_core.backend import CheckerBackend
 
@@ -802,9 +802,19 @@ def _plain_statements(body: list[ast.stmt]) -> Iterable[ast.stmt]:
             yield stmt
 
 
-def _reject_annotation_uses(
-    annotation: ast.expr, node: ast.ClassDef, klass: _Class, declared: dict[str, ast.stmt], *, future: bool
-) -> None:
+@dataclass(slots=True, frozen=True, kw_only=True)
+class _AnnotationScope:
+    node: ast.ClassDef
+    klass: _Class
+    declared: dict[str, ast.stmt]
+    local: set[str]
+    future: bool
+    qualname: Callable[[ast.expr], str | None]
+
+
+def _reject_annotation_uses(annotation: ast.expr, scope: _AnnotationScope) -> None:
+    node, klass, declared, local, future = scope.node, scope.klass, scope.declared, scope.local, scope.future
+    qualname = scope.qualname
     # Annotations are evaluated lazily against the class namespace. A field with a value is in that namespace,
     # so an unquoted annotation naming it gets the attrs object; a quoted one never resolves to the type.
     pending: list[tuple[ast.AST, bool]] = [(annotation, future)]
@@ -817,10 +827,10 @@ def _reject_annotation_uses(
             pending.append((parsed, True))
             continue
         if isinstance(item, ast.Subscript):
-            head = item.value.attr if isinstance(item.value, ast.Attribute) else getattr(item.value, "id", "")
-            if head == "Literal":
+            head = qualname(item.value)
+            if head == "typing.Literal":
                 continue
-            if head == "Annotated":
+            if head == "typing.Annotated":
                 # only the first argument of `Annotated` is a type
                 args = item.slice.elts if isinstance(item.slice, ast.Tuple) else [item.slice]
                 pending.extend([(item.value, quoted), *([(args[0], quoted)] if args else [])])
@@ -828,10 +838,33 @@ def _reject_annotation_uses(
         if isinstance(item, ast.Name):
             # a string is looked up as written, so it never meets a private name's mangled form
             key = item.id if quoted else _mangle(node.name, item.id)
+            # a name bound in the class body is what attrs evaluates the annotation against, not the module's
+            if key in local:
+                msg = f"the annotation of a field of `{klass.name}` names `{item.id}`, which the class body binds"
+                raise _invalid(msg)
             if key in declared and (quoted or getattr(declared[key], "value", None) is not None):
                 msg = f"attrs field `{item.id}` of `{klass.name}` is named in an annotation, which attrs resolves to the field"
                 raise _invalid(msg)
         pending.extend((child, quoted) for child in ast.iter_child_nodes(item))
+
+
+def _class_scope_names(node: ast.ClassDef) -> set[str]:
+    names: set[str] = set()
+    pending: list[ast.AST] = list(node.body)
+    while pending:
+        item = pending.pop()
+        names.update(_class_scope_bindings(item))
+        pending.extend(_class_scope_children(item))
+    return names
+
+
+def _future_annotations(module: _Module) -> bool:
+    return module.tree is not None and any(
+        isinstance(stmt, ast.ImportFrom)
+        and stmt.module == "__future__"
+        and any(alias.name == "annotations" for alias in stmt.names)
+        for stmt in module.tree.body
+    )
 
 
 def _class_scope_bindings(item: ast.AST) -> list[str]:
@@ -2270,17 +2303,23 @@ class _Resolver:
             if isinstance(decorator, ast.Attribute) and decorator.attr in {"default", "validator"}
         ]
 
-    @staticmethod
     def _attrs_reject_field_uses(
-        node: ast.ClassDef, klass: _Class, declared: dict[str, ast.stmt], hooks: list[ast.Attribute]
+        self, node: ast.ClassDef, klass: _Class, declared: dict[str, ast.stmt], hooks: list[ast.Attribute]
     ) -> None:
         allowed = {id(decorator.value) for decorator in hooks if isinstance(decorator.value, ast.Name)}
         declaring = {id(stmt) for stmt in declared.values()}
-        future = klass.module.tree is not None and any(
-            isinstance(stmt, ast.ImportFrom)
-            and stmt.module == "__future__"
-            and any(alias.name == "annotations" for alias in stmt.names)
-            for stmt in klass.module.tree.body
+
+        def qualname(expr: ast.expr) -> str | None:
+            head, head_module = self._unalias(expr, klass.module)
+            return self._external_name(head, head_module)
+
+        scope = _AnnotationScope(
+            node=node,
+            klass=klass,
+            declared=declared,
+            local=_class_scope_names(node) - set(declared),
+            future=_future_annotations(klass.module),
+            qualname=qualname,
         )
         pending: list[ast.AST] = list(node.body)
         while pending:
@@ -2310,7 +2349,7 @@ class _Resolver:
                 )
                 raise _invalid(msg)
             if isinstance(item, ast.AnnAssign):
-                _reject_annotation_uses(item.annotation, node, klass, declared, future=future)
+                _reject_annotation_uses(item.annotation, scope)
                 children = [child for child in _class_scope_children(item) if child is not item.annotation]
             else:
                 children = _class_scope_children(item)
