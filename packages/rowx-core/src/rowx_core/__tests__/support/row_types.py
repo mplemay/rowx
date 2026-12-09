@@ -439,6 +439,31 @@ ATTRS_ROWS: Final[list[Row]] = [
         ("named", "validator", "by_name", (("x", ("x",), False, False),)),
         "ok",
     ),
+    (
+        "@attrs.define\nclass Base:\n    x: 'Annotated[int, object()]'\nclass T(Base): pass",
+        ("named", "validator", "by_name", (("x", ("x",), False, True),)),
+        "ok",
+    ),
+    (
+        "@attrs.define\nclass Base:\n    x: 'Annotated[int, object()]'\n@attrs.define\nclass T(Base): pass",
+        ("named", "validator", "by_name", (("x", ("x",), False, True),)),
+        "ok",
+    ),
+    (
+        "@attrs.define\nclass Base:\n    x: 'Annotated[int, object()]'\nclass T(Base):\n    x: 'Annotated[int, object()]'",
+        ("named", "validator", "by_name", (("x", ("x",), False, True),)),
+        "invalid-row-type",
+    ),
+    (
+        "@attrs.define\nclass Base:\n    x: 'Annotated[int, object()]'\nclass T(Base):\n    x: 'Annotated[int, object(), 1]'",
+        "unresolved",
+        "invalid-row-type",
+    ),
+    (
+        "@attrs.define\nclass Base:\n    x: int\n@attrs.define\nclass T(Base):\n    x: ClassVar[int] = 1\n    y: int = 2",
+        "unresolved",
+        "invalid-row-type",
+    ),
 ]
 
 ROWS: Final[list[Row]] = [

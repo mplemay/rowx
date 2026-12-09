@@ -754,3 +754,26 @@ def test_attrs_rejects_enum_names_that_are_not_plain_members(tmp_path: Path, bod
     assert result.row_type is None
     assert result.diagnostic is not None
     assert "dynamic default" in result.diagnostic.message
+
+
+def test_attrs_rejects_private_global_in_a_field_option(tmp_path: Path) -> None:
+    result = _resolve_attrs(
+        tmp_path,
+        "def __convert(v: int | None) -> str: return str(v)\n"
+        "def _Row__convert(v: str) -> str: return v\n"
+        "@attrs.define\nclass Row:\n    x: str = attrs.field(converter=__convert)",
+    )
+    assert result.row_type is None
+    assert result.diagnostic is not None
+    assert "private name `__convert`" in result.diagnostic.message
+
+
+def test_attrs_rejects_classvar_redeclaring_an_inherited_field(tmp_path: Path) -> None:
+    result = _resolve_attrs(
+        tmp_path,
+        "from typing import ClassVar\n@attrs.define\nclass Base:\n    x: int\n"
+        "@attrs.define\nclass Row(Base):\n    x: ClassVar[int] = 1\n    y: int = 2",
+    )
+    assert result.row_type is None
+    assert result.diagnostic is not None
+    assert "as a `ClassVar`" in result.diagnostic.message

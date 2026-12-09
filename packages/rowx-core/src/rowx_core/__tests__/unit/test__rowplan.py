@@ -1374,3 +1374,32 @@ def test_a_generic_alias_chain_is_followed_to_the_depth_limit_and_no_further() -
     assert row_plan(namespace[f"A{MAX_ALIAS_DEPTH - 1}"][int]).arity == 2  # ty: ignore[not-subscriptable]
     with pytest.raises(InterfaceError, match=f"alias chain deeper than {MAX_ALIAS_DEPTH}"):
         row_plan(namespace[f"A{MAX_ALIAS_DEPTH}"][int])  # ty: ignore[not-subscriptable]
+
+
+POSTPONED_BASE: Final[str] = (
+    "from __future__ import annotations\nimport attrs\nfrom typing import Annotated\n"
+    "@attrs.define\nclass Base:\n    x: Annotated[int, object()]\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("body", "conflict"),
+    [
+        ("class T(Base): pass", False),
+        ("@attrs.define\nclass T(Base): pass", False),
+        ("@attrs.define\nclass T(Base):\n    y: int = 1", False),
+        ("class T(Base):\n    x: Annotated[int, object(), 1]", True),
+        ("@attrs.define\nclass T(Base):\n    x: Annotated[int, 'other']", False),
+    ],
+)
+def test_attrs_postponed_annotated_metadata_is_one_declaration(
+    monkeypatch: pytest.MonkeyPatch, body: str, *, conflict: bool
+) -> None:
+    module = types.ModuleType("postponed_row")
+    monkeypatch.setitem(sys.modules, "postponed_row", module)
+    exec(POSTPONED_BASE + body, module.__dict__)  # ruff: ignore[exec-builtin]
+    if conflict:
+        with pytest.raises(InterfaceError, match="conflicting attrs type metadata"):
+            row_plan(module.T)
+    else:
+        assert row_plan(module.T).arity >= 1

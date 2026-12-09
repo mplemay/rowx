@@ -2125,6 +2125,10 @@ class _Resolver:
         for stmt, key in annotated:
             if self._special(stmt.annotation, klass.module) != "ClassVar":
                 declared.setdefault(key, stmt)
+            elif any(key in base.fields for base in rest):
+                # attrs keeps the inherited field, whatever the subclass says
+                msg = f"`{klass.name}` redeclares the inherited attrs field `{key}` as a `ClassVar`"
+                raise _invalid(msg)
         hooks = self._attrs_hook_decorators(node)
         # the reference scan runs first so a reference reports its own message, not a collection error
         self._attrs_reject_field_uses(node, klass, declared, hooks)
@@ -2272,6 +2276,15 @@ class _Resolver:
                 break
             bound.update(_mangle(klass.name, name) for name in _class_scope_names_of(member))
         for name in ast.walk(value):
+            # the compiler turns a private name into `_Class__name` even where only a global of that name was meant
+            if (
+                isinstance(name, ast.Name)
+                and isinstance(name.ctx, ast.Load)
+                and name.id.startswith("__")
+                and not name.id.endswith("__")
+            ):
+                msg = f"`{klass.name}` uses the private name `{name.id}` in a field declaration"
+                raise _invalid(msg)
             if isinstance(name, ast.Name) and isinstance(name.ctx, ast.Load) and _mangle(klass.name, name.id) in bound:
                 msg = f"`{klass.name}` refers to the class-local name `{name.id}` in a field declaration"
                 raise _invalid(msg)

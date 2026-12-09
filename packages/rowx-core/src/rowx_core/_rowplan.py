@@ -35,6 +35,7 @@ from typing import (
     is_protocol,
     is_typeddict,
 )
+from weakref import WeakKeyDictionary
 
 from rowx_core.errors import InterfaceError
 
@@ -489,17 +490,28 @@ def _declared_typeddict(t: type) -> dict[str, tuple[type, object]]:
 
 
 # one annotation resolved in the namespace of the class that declares it; a name that is not available raises `NameError`
+_RESOLVED: WeakKeyDictionary[type, dict[tuple[str, object], object]] = WeakKeyDictionary()
+
+
+# an annotation text is evaluated once per declaring class, so every reader of one declaration sees the same object:
+# metadata such as `object()` compares unequal across two evaluations
 def _resolve(klass: type, annotation: object, key: str) -> object:
+    text = annotation.__forward_arg__ if isinstance(annotation, ForwardRef) else annotation
+    cache = _RESOLVED.setdefault(klass, {}) if isinstance(text, str) else {}
+    if (key, text) in cache:
+        return cache[key, text]
     holder = type("Holder", (), {"__annotations__": {key: annotation}})
     module = sys.modules.get(klass.__module__)
     # a quoted `T` names a type parameter, which lives outside the class body
     params = {param.__name__: param for param in getattr(klass, "__parameters__", ())}
-    return get_type_hints(
+    resolved = get_type_hints(
         holder,
         globalns=vars(module) if module is not None else {},
         localns={**params, **vars(klass)},
         include_extras=True,
     )[key]
+    cache[key, text] = resolved
+    return resolved
 
 
 type Bindings = dict[type, dict[object, object]]
@@ -600,7 +612,6 @@ class _AttrsInfo(Protocol):
     kw_only: bool
     type: object
     converter: object
-    inherited: bool
 
 
 def _attrs_constructor(t: type, infos: tuple[_AttrsInfo, ...], nothing: object) -> list[Spec]:
@@ -643,11 +654,7 @@ def _attrs_metadata(t: type, infos: tuple[_AttrsInfo, ...], hints: dict[str, obj
     for info in infos:
         if not info.init or info.name not in hints:
             continue
-        owner, annotation = declared.get(info.name, (t, None))
-        # one declaration read twice: an annotation text evaluates to equal types, but metadata may not compare equal
-        text = annotation.__forward_arg__ if isinstance(annotation, ForwardRef) else annotation
-        if isinstance(text, str) and text == info.type and info.inherited == (owner is not t):
-            continue
+        owner = declared.get(info.name, (t, None))[0]
         try:
             metadata_type = _subst(_resolve(owner, info.type, info.name), bindings.get(owner, {}))
         except NameError as err:
