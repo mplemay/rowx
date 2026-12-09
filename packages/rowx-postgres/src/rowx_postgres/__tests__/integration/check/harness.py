@@ -4,6 +4,8 @@ from pathlib import Path
 from re import Pattern, compile as re_compile
 from typing import TYPE_CHECKING, Final
 
+import psycopg
+
 from rowx.check.config import load_config
 from rowx.check.runner import run_check
 from rowx.check.walk import discover_files
@@ -52,3 +54,15 @@ def check_case(path: Path, database_url: str) -> list[str]:
     files = discover_files(config, path.parent, [path])
     result = asyncio.run(run_check(config, files, database_url, 1))
     return diff(parse_markers(path.read_text(encoding="utf-8")), actual_diagnostics(result.reports))
+
+
+# a scratch database is tagged `rowx:<pid>@<host>:<time>` by the process that made it, so a test names its own scratch
+# databases by that pid. A snapshot of every `rowx_check_%` database would also hold the live ones of other workers
+def scratch_databases_of(dsn: str, pid: int) -> set[str]:
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        rows = conn.execute(
+            "SELECT datname FROM pg_database WHERE datname LIKE 'rowx\\_check\\_%%'"
+            " AND shobj_description(oid, 'pg_database') LIKE %s",
+            (f"rowx:{pid}@%",),
+        ).fetchall()
+    return {row[0] for row in rows}
