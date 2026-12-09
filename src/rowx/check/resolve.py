@@ -2085,6 +2085,17 @@ class _Resolver:
                         else self._dataclass_field(stmt, key, klass, inherited)
                     )
 
+    def _attrs_undecorated_fields(self, info: _Info, node: ast.ClassDef, klass: _Class, rest: list[_Info]) -> None:
+        if (first := next((base for base in rest if base.decorated), None)) is None:
+            return
+        # attrs compares a re-annotation of an inherited field with its own record at runtime
+        for _, key in self._annotated(node):
+            if key in first.fields:
+                msg = f"`{klass.name}` re-annotates the inherited attrs field `{key}` without `@attrs.define`"
+                raise _invalid(msg)
+        info.fields = dict(first.fields)
+        info.init = first.init
+
     def _attrs_fields(self, info: _Info, node: ast.ClassDef, klass: _Class) -> None:
         rest = [self._info(member, ()) for member in self._mro(klass)[1:]]
         if any(
@@ -2093,9 +2104,7 @@ class _Resolver:
             msg = f"`{klass.name}` defines a custom constructor"
             raise _invalid(msg)
         if not info.decorated:
-            if (first := next((base for base in rest if base.decorated), None)) is not None:
-                info.fields = dict(first.fields)
-                info.init = first.init
+            self._attrs_undecorated_fields(info, node, klass, rest)
             return
         annotated = self._annotated(node)
         declared: dict[str, ast.stmt] = {}
@@ -2361,7 +2370,7 @@ class _Resolver:
             node=node,
             klass=klass,
             declared=declared,
-            local=_class_scope_names(node) - set(declared),
+            local={_mangle(node.name, name) for name in _class_scope_names(node)} - set(declared),
             future=_future_annotations(klass.module),
             qualname=qualname,
         )

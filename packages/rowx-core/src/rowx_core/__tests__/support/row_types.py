@@ -389,6 +389,41 @@ ATTRS_ROWS: Final[list[Row]] = [
         ("named", "validator", "by_name", (("id", ("id",), False, True),)),
         "ok",
     ),
+    (
+        "@attrs.define\nclass Base:\n    x: int\nclass T(Base): pass",
+        ("named", "validator", "by_name", (("x", ("x",), False, True),)),
+        "ok",
+    ),
+    (
+        "@attrs.define\nclass Base:\n    x: int\nclass T(Base):\n    y: str",
+        ("named", "validator", "by_name", (("x", ("x",), False, True),)),
+        "ok",
+    ),
+    (
+        "@attrs.define\nclass Base:\n    x: int\nclass T(Base):\n    n: ClassVar[int] = 1\n    def m(self): return 1",
+        ("named", "validator", "by_name", (("x", ("x",), False, True),)),
+        "ok",
+    ),
+    (
+        "@attrs.define\nclass Base:\n    x: int\nclass T(Base):\n    x: int",
+        ("named", "validator", "by_name", (("x", ("x",), False, True),)),
+        "invalid-row-type",
+    ),
+    (
+        "@attrs.define\nclass Base:\n    x: int\nclass T(Base):\n    x: str",
+        "unresolved",
+        "invalid-row-type",
+    ),
+    (
+        "@attrs.define\nclass Base:\n    x: int\nclass T(Base):\n    x: int | None",
+        "unresolved",
+        "invalid-row-type",
+    ),
+    (
+        "@attrs.define\nclass Base:\n    x: int\nclass T(Base):\n    x: Annotated[int, 'metadata']",
+        "unresolved",
+        "invalid-row-type",
+    ),
 ]
 
 ROWS: Final[list[Row]] = [

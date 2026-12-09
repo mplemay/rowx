@@ -678,3 +678,15 @@ def test_attrs_default_from_another_module_constant(tmp_path: Path) -> None:
     assert result.diagnostic is None
     assert result.row_type is not None
     assert not result.row_type.fields[0].required
+
+
+@pytest.mark.parametrize("name", ["__T", "_Row__T"])
+def test_attrs_mangled_class_local_annotation_name_is_rejected(tmp_path: Path, name: str) -> None:
+    # `__T` in the class body is stored as `_Row__T`, which a quoted `'_Row__T'` also reaches
+    annotation = "__T" if name == "__T" else "'_Row__T'"
+    result = _resolve_attrs(
+        tmp_path, f"__T = int | None\n@attrs.define\nclass Row:\n    type __T = str\n    x: {annotation}"
+    )
+    assert result.row_type is None
+    assert result.diagnostic is not None
+    assert "which the class body binds" in result.diagnostic.message
