@@ -819,12 +819,28 @@ class _AnnotationScope:
     qualname: Callable[[ast.expr], str | None]
 
 
+def _reject_annotation_name(item: ast.Name, scope: _AnnotationScope, *, quoted: bool) -> None:
+    node, klass, declared, local = scope.node, scope.klass, scope.declared, scope.local
+    if not quoted and item.id.startswith("__") and not item.id.endswith("__"):
+        # the compiler turns an unquoted private name into `_Class__name`, even where only a global was meant
+        msg = f"the annotation of a field of `{klass.name}` uses the private name `{item.id}`"
+        raise _invalid(msg)
+    # a string is looked up as written, so it never meets a private name's mangled form
+    key = item.id if quoted else _mangle(node.name, item.id)
+    # a name bound in the class body is what attrs evaluates the annotation against, not the module's
+    if key in local:
+        msg = f"the annotation of a field of `{klass.name}` names `{item.id}`, which the class body binds"
+        raise _invalid(msg)
+    if key in declared and (quoted or getattr(declared[key], "value", None) is not None):
+        msg = f"attrs field `{item.id}` of `{klass.name}` is named in an annotation, which attrs resolves to the field"
+        raise _invalid(msg)
+
+
 def _reject_annotation_uses(annotation: ast.expr, scope: _AnnotationScope) -> None:
-    node, klass, declared, local, future = scope.node, scope.klass, scope.declared, scope.local, scope.future
     qualname = scope.qualname
     # Annotations are evaluated lazily against the class namespace. A field with a value is in that namespace,
     # so an unquoted annotation naming it gets the attrs object; a quoted one never resolves to the type.
-    pending: list[tuple[ast.AST, bool]] = [(annotation, future)]
+    pending: list[tuple[ast.AST, bool]] = [(annotation, scope.future)]
     while pending:
         item, quoted = pending.pop()
         if isinstance(item, ast.Constant) and isinstance(item.value, str):
@@ -843,15 +859,7 @@ def _reject_annotation_uses(annotation: ast.expr, scope: _AnnotationScope) -> No
                 pending.extend([(item.value, quoted), *([(args[0], quoted)] if args else [])])
                 continue
         if isinstance(item, ast.Name):
-            # a string is looked up as written, so it never meets a private name's mangled form
-            key = item.id if quoted else _mangle(node.name, item.id)
-            # a name bound in the class body is what attrs evaluates the annotation against, not the module's
-            if key in local:
-                msg = f"the annotation of a field of `{klass.name}` names `{item.id}`, which the class body binds"
-                raise _invalid(msg)
-            if key in declared and (quoted or getattr(declared[key], "value", None) is not None):
-                msg = f"attrs field `{item.id}` of `{klass.name}` is named in an annotation, which attrs resolves to the field"
-                raise _invalid(msg)
+            _reject_annotation_name(item, scope, quoted=quoted)
         pending.extend((child, quoted) for child in ast.iter_child_nodes(item))
 
 
@@ -904,6 +912,25 @@ def _class_scope_names_of(stmt: ast.stmt) -> set[str]:
         names.update(_class_scope_bindings(item))
         pending.extend(_class_scope_children(item))
     return names
+
+
+def _reject_uses(
+    item: ast.AST, node: ast.ClassDef, klass: _Class, declared: dict[str, ast.stmt], allowed: set[int]
+) -> None:
+    if _is_reflective(item):
+        msg = f"`{klass.name}` reflects on its class namespace, which can't be checked"
+        raise _invalid(msg)
+    if (
+        isinstance(item, ast.Name)
+        and isinstance(item.ctx, ast.Load)
+        and _mangle(node.name, item.id) in declared
+        and id(item) not in allowed
+    ):
+        msg = (
+            f"attrs field `{item.id}` of `{klass.name}` may only be referenced by its declaration "
+            f"or by `@{item.id}.default` / `@{item.id}.validator`"
+        )
+        raise _invalid(msg)
 
 
 def _class_scope_names(node: ast.ClassDef) -> set[str]:
@@ -2400,24 +2427,13 @@ class _Resolver:
         while pending:
             item = pending.pop()
             _reject_rebinding(item, node, klass, declared, declaring)
-            if _is_reflective(item):
-                msg = f"`{klass.name}` reflects on its class namespace, which can't be checked"
-                raise _invalid(msg)
-            if (
-                isinstance(item, ast.Name)
-                and isinstance(item.ctx, ast.Load)
-                and _mangle(node.name, item.id) in declared
-                and id(item) not in allowed
-            ):
-                msg = (
-                    f"attrs field `{item.id}` of `{klass.name}` may only be referenced by its declaration "
-                    f"or by `@{item.id}.default` / `@{item.id}.validator`"
-                )
-                raise _invalid(msg)
+            _reject_uses(item, node, klass, declared, allowed)
             if isinstance(item, ast.AnnAssign):
                 _reject_annotation_uses(item.annotation, scope)
-                # `Annotated` metadata is class-scope code, run now or when the annotation is evaluated later
-                pending.extend(_annotated_metadata(item.annotation, scope.qualname))
+                # `Annotated` metadata runs now or when the annotation is evaluated later, so all of it is scanned
+                for metadata in _annotated_metadata(item.annotation, scope.qualname):
+                    for part in ast.walk(metadata):
+                        _reject_uses(part, node, klass, declared, allowed)
                 children = [child for child in _class_scope_children(item) if child is not item.annotation]
             else:
                 children = _class_scope_children(item)

@@ -689,7 +689,7 @@ def test_attrs_mangled_class_local_annotation_name_is_rejected(tmp_path: Path, n
     )
     assert result.row_type is None
     assert result.diagnostic is not None
-    assert "which the class body binds" in result.diagnostic.message
+    assert "which the class body binds" in result.diagnostic.message or "private name" in result.diagnostic.message
 
 
 def test_attrs_mangled_class_local_name_in_field_option_is_rejected(tmp_path: Path) -> None:
@@ -777,3 +777,33 @@ def test_attrs_rejects_classvar_redeclaring_an_inherited_field(tmp_path: Path) -
     assert result.row_type is None
     assert result.diagnostic is not None
     assert "as a `ClassVar`" in result.diagnostic.message
+
+
+def test_attrs_rejects_private_global_in_an_unquoted_annotation(tmp_path: Path) -> None:
+    result = _resolve_attrs(tmp_path, "__T = int | None\n_Row__T = str\n@attrs.define\nclass Row:\n    x: __T")
+    assert result.row_type is None
+    assert result.diagnostic is not None
+    assert "private name `__T`" in result.diagnostic.message
+
+
+def test_attrs_quoted_private_annotation_name_is_not_mangled(tmp_path: Path) -> None:
+    result = _resolve_attrs(tmp_path, "__T = int | None\n@attrs.define\nclass Row:\n    x: '__T'")
+    assert "private name" not in (result.diagnostic.message if result.diagnostic else "")
+
+
+@pytest.mark.parametrize(
+    "annotation",
+    [
+        "'Annotated[int, tuple([a.default(lambda s: 1) for _ in (1,)])]'",
+        "Annotated[int, tuple([a.default(lambda s: 1) for _ in (1,)])]",
+        "'Annotated[int, [locals() for _ in (1,)]]'",
+        "Annotated[int, (lambda: a)]",
+    ],
+)
+def test_attrs_scans_comprehensions_and_lambdas_in_annotated_metadata(tmp_path: Path, annotation: str) -> None:
+    result = _resolve_attrs(
+        tmp_path,
+        f"from typing import Annotated\n@attrs.define\nclass Row:\n    a: int = attrs.field()\n    b: {annotation} = 0",
+    )
+    assert result.row_type is None
+    assert result.diagnostic is not None

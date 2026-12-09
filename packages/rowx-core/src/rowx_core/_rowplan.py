@@ -497,8 +497,9 @@ _RESOLVED: WeakKeyDictionary[type, dict[tuple[str, object], object]] = WeakKeyDi
 # metadata such as `object()` compares unequal across two evaluations
 def _resolve(klass: type, annotation: object, key: str) -> object:
     text = annotation.__forward_arg__ if isinstance(annotation, ForwardRef) else annotation
-    cache = _RESOLVED.setdefault(klass, {}) if isinstance(text, str) else {}
-    if (key, text) in cache:
+    # an evaluated annotation may be unhashable, so only a text is cached
+    cache = _RESOLVED.setdefault(klass, {}) if isinstance(text, str) else None
+    if cache is not None and (key, text) in cache:
         return cache[key, text]
     holder = type("Holder", (), {"__annotations__": {key: annotation}})
     module = sys.modules.get(klass.__module__)
@@ -510,7 +511,8 @@ def _resolve(klass: type, annotation: object, key: str) -> object:
         localns={**params, **vars(klass)},
         include_extras=True,
     )[key]
-    cache[key, text] = resolved
+    if cache is not None:
+        cache[key, text] = resolved
     return resolved
 
 

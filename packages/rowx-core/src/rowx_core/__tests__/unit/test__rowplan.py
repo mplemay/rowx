@@ -1403,3 +1403,17 @@ def test_attrs_postponed_annotated_metadata_is_one_declaration(
             row_plan(module.T)
     else:
         assert row_plan(module.T).arity >= 1
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "@dataclass\nclass T:\n    x: Annotated[int, []]",
+        "class T(TypedDict):\n    x: Annotated[int, []]",
+        "class T(BaseModel):\n    x: Annotated[int, []]",
+        "@attrs.define\nclass T:\n    x: Annotated[int, []]",
+        "@attrs.define\nclass T:\n    x: 'Annotated[int, []]'",
+    ],
+)
+def test_unhashable_annotated_metadata_is_not_cached(source: str, evaluate: Evaluate) -> None:
+    assert row_plan(evaluate(source)).arity == 1
