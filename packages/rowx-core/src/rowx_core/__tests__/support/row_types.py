@@ -264,6 +264,101 @@ ATTRS_ROWS: Final[list[Row]] = [
         ("named", "validator", "by_name", (("x", ("x",), False, False), ("y", ("y",), False, False))),
         "ok",
     ),
+    (
+        "from datetime import date\n@attrs.define\nclass T:\n    date: date",
+        ("named", "validator", "by_name", (("date", ("date",), False, True),)),
+        "ok",
+    ),
+    (
+        "from datetime import date\n@attrs.define\nclass T:\n    date: date\n    other: date",
+        (
+            "named",
+            "validator",
+            "by_name",
+            (
+                ("date", ("date",), False, True),
+                ("other", ("other",), False, True),
+            ),
+        ),
+        "ok",
+    ),
+    (
+        "import uuid\n@attrs.define\nclass T:\n    uuid: uuid.UUID",
+        ("named", "validator", "by_name", (("uuid", ("uuid",), False, True),)),
+        "ok",
+    ),
+    (
+        "from datetime import date\n@attrs.define\nclass T:\n    date: date = attrs.field()",
+        "unresolved",
+        "invalid-row-type",
+    ),
+    (
+        "from datetime import date\n@attrs.define\nclass T:\n    date: 'date'",
+        "unresolved",
+        "invalid-row-type",
+    ),
+    (
+        "from datetime import date\n@attrs.define\nclass T:\n    date: int = attrs.field()\n    other: date",
+        "unresolved",
+        "invalid-row-type",
+    ),
+    (
+        "from datetime import date\n@attrs.define\nclass T:\n    other: date\n    date: int = attrs.field(default=1)",
+        "unresolved",
+        "invalid-row-type",
+    ),
+    (
+        "@attrs.define\nclass T:\n    __x: int",
+        ("named", "validator", "by_name", (("_T__x", ("T__x",), False, True),)),
+        "ok",
+    ),
+    (
+        "@attrs.define\nclass T:\n    __x: int = attrs.field()\n    @__x.default\n    def make(self): return 1",
+        ("named", "validator", "by_name", (("_T__x", ("T__x",), False, False),)),
+        "ok",
+    ),
+    (
+        "@attrs.define\nclass T:\n    __x: int = attrs.field(alias='ex')",
+        ("named", "validator", "by_name", (("_T__x", ("ex",), False, True),)),
+        "ok",
+    ),
+    (
+        "@attrs.define\nclass T:\n    n: ClassVar[int] = 1\n    x: int",
+        ("named", "validator", "by_name", (("x", ("x",), False, True),)),
+        "ok",
+    ),
+    (
+        "@attrs.define\nclass Base:\n    a: int\n    b: int = 1\n@attrs.define\nclass T(Base):\n    a: str = 'x'\n    c: int = 2",
+        (
+            "named",
+            "validator",
+            "by_name",
+            (
+                ("b", ("b",), False, False),
+                ("a", ("a",), False, False),
+                ("c", ("c",), False, False),
+            ),
+        ),
+        "ok",
+    ),
+    (
+        "@attrs.define\nclass Base:\n    h: int = attrs.field(init=False, default=0)\n    a: int\n@attrs.define\nclass T(Base):\n    b: int",
+        (
+            "named",
+            "validator",
+            "by_name",
+            (
+                ("a", ("a",), False, True),
+                ("b", ("b",), False, True),
+            ),
+        ),
+        "ok",
+    ),
+    (
+        "@attrs.define\nclass T:\n    id: int\n    x: int = attrs.field(init=False)\n    @x.default\n    def make(self): return 1",
+        ("named", "validator", "by_name", (("id", ("id",), False, True),)),
+        "ok",
+    ),
 ]
 
 ROWS: Final[list[Row]] = [

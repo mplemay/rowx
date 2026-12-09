@@ -1,5 +1,6 @@
 import ast
 import builtins
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from io import BytesIO
 from keyword import iskeyword
@@ -20,6 +21,8 @@ if TYPE_CHECKING:
     from rowx.check.config import Config
 
 MAX_HOPS: Final[int] = 16
+REFLECTIVE_NAMES: Final[frozenset[str]] = frozenset({"locals", "vars", "exec", "eval", "compile", "__import__"})
+REFLECTIVE_ATTRIBUTES: Final[frozenset[str]] = frozenset({"_getframe", "currentframe", "f_locals"})
 INIT_FILE: Final[str] = "__init__.py"
 TYPING_MODULES: Final[frozenset[str]] = frozenset({"typing", "typing_extensions"})
 BUILTIN_NAMES: Final[frozenset[str]] = frozenset(dir(builtins))
@@ -1993,13 +1996,16 @@ class _Resolver:
             for key, source in base.fields.items():
                 info.fields.pop(key, None)
                 info.fields[key] = source
-        for stmt, key in self._annotated(node):
-            info.fields.pop(key, None)
-            info.fields[key] = self._attrs_field(stmt, key, klass)
+        annotated = self._annotated(node)
+        for stmt, key in annotated:
             if self._special(stmt.annotation, klass.module) != "ClassVar":
                 declared.setdefault(key, stmt)
-        self._attrs_reject_field_uses(node, klass, declared)
-        _Resolver._attrs_default_hooks(info, node, klass)
+        hooks = self._attrs_hook_decorators(node)
+        self._attrs_reject_field_uses(node, klass, declared, hooks)
+        for stmt, key in annotated:
+            info.fields.pop(key, None)
+            info.fields[key] = self._attrs_field(stmt, key, klass)
+        self._attrs_default_hooks(info, node, klass, declared, hooks)
 
     def _attrs_field_call(self, expr: ast.expr, module: _Module, key: str) -> tuple[ast.Call, _Module] | None:
         field = self._attrs_trace_field(expr, module)
@@ -2199,61 +2205,99 @@ class _Resolver:
             raise _invalid(msg)
 
     @staticmethod
-    def _attrs_reject_field_uses(node: ast.ClassDef, klass: _Class, declared: dict[str, ast.stmt]) -> None:
-        # Only `@x.default` / `@x.validator` on a top-level method may mention a field name at class scope.
-        hooks = {
-            id(decorator.value)
+    def _attrs_hook_decorators(node: ast.ClassDef) -> list[ast.Attribute]:
+        # `@x.default` and `@x.validator` on a method that is a direct statement of the class body
+        return [
+            decorator
             for stmt in node.body
             if isinstance(stmt, ast.FunctionDef)
             for decorator in stmt.decorator_list
             if isinstance(decorator, ast.Attribute)
             and decorator.attr in {"default", "validator"}
             and isinstance(decorator.value, ast.Name)
-        }
+        ]
+
+    @staticmethod
+    def _attrs_reject_field_uses(
+        node: ast.ClassDef, klass: _Class, declared: dict[str, ast.stmt], hooks: list[ast.Attribute]
+    ) -> None:
+        allowed = {id(decorator.value) for decorator in hooks}
         declaring = {id(stmt) for stmt in declared.values()}
+        future = klass.module.tree is not None and any(
+            isinstance(stmt, ast.ImportFrom)
+            and stmt.module == "__future__"
+            and any(alias.name == "annotations" for alias in stmt.names)
+            for stmt in klass.module.tree.body
+        )
         pending: list[ast.AST] = list(node.body)
         while pending:
             item = pending.pop()
-            if id(item) in declaring:
-                pending.extend(
-                    child
-                    for child in ast.iter_child_nodes(item)
-                    if not (isinstance(child, ast.Name) and isinstance(child.ctx, ast.Store))
-                )
-                continue
             for name in _class_scope_bindings(item):
-                if _mangle(node.name, name) in declared:
-                    msg = f"attrs field `{name}` of `{klass.name}` is rebound outside its declaration"
+                if id(item) not in declaring and _mangle(node.name, name) in declared:
+                    msg = f"attrs field `{name}` of `{klass.name}` is rebound or shadowed in the class body"
                     raise _invalid(msg)
+            reflective = (isinstance(item, ast.Name) and item.id in REFLECTIVE_NAMES) or (
+                isinstance(item, ast.Attribute) and item.attr in REFLECTIVE_ATTRIBUTES
+            )
+            if reflective and not isinstance(getattr(item, "ctx", None), ast.Store):
+                msg = f"`{klass.name}` reflects on its class namespace, which can't be checked"
+                raise _invalid(msg)
             if (
                 isinstance(item, ast.Name)
                 and isinstance(item.ctx, ast.Load)
                 and _mangle(node.name, item.id) in declared
-                and id(item) not in hooks
+                and id(item) not in allowed
             ):
                 msg = (
-                    f"attrs field `{item.id}` of `{klass.name}` is referenced outside its declaration "
-                    f"and `@{item.id}.default`/`@{item.id}.validator` hooks"
+                    f"attrs field `{item.id}` of `{klass.name}` may only be referenced by its declaration "
+                    f"or by `@{item.id}.default` / `@{item.id}.validator`"
                 )
                 raise _invalid(msg)
-            pending.extend(_class_scope_children(item))
+            if isinstance(item, ast.AnnAssign):
+                _Resolver._attrs_reject_annotation_uses(item.annotation, node, klass, declared, future=future)
+                children = [child for child in _class_scope_children(item) if child is not item.annotation]
+            else:
+                children = _class_scope_children(item)
+            if id(item) in declaring:
+                children = [c for c in children if not (isinstance(c, ast.Name) and isinstance(c.ctx, ast.Store))]
+            pending.extend(children)
 
     @staticmethod
-    def _attrs_default_hooks(info: _Info, node: ast.ClassDef, klass: _Class) -> None:
-        for stmt in node.body:
-            if not isinstance(stmt, ast.FunctionDef):
+    def _attrs_reject_annotation_uses(
+        annotation: ast.expr, node: ast.ClassDef, klass: _Class, declared: dict[str, ast.stmt], *, future: bool
+    ) -> None:
+        # Annotations are evaluated lazily against the class namespace. A field with a value is in that namespace,
+        # so an unquoted annotation naming it gets the attrs object; a quoted one never resolves to the type.
+        pending: list[tuple[ast.AST, bool]] = [(annotation, future)]
+        while pending:
+            item, quoted = pending.pop()
+            if isinstance(item, ast.Constant) and isinstance(item.value, str):
+                with suppress(SyntaxError):
+                    pending.append((ast.parse(item.value.strip(), mode="eval").body, True))
                 continue
-            for decorator in stmt.decorator_list:
-                if (
-                    isinstance(decorator, ast.Attribute)
-                    and decorator.attr == "default"
-                    and isinstance(decorator.value, ast.Name)
-                ):
-                    source = info.fields.get(_mangle(node.name, decorator.value.id))
-                    if source is None:
-                        msg = f"`{klass.name}` has an untraceable attrs default"
-                        raise _invalid(msg)
-                    info.fields[source.key] = replace(source, default=True)
+            if (
+                isinstance(item, ast.Name)
+                and (key := _mangle(node.name, item.id)) in declared
+                and (quoted or getattr(declared[key], "value", None) is not None)
+            ):
+                msg = f"attrs field `{item.id}` of `{klass.name}` is named in an annotation, which attrs resolves to the field"
+                raise _invalid(msg)
+            pending.extend((child, quoted) for child in ast.iter_child_nodes(item))
+
+    @staticmethod
+    def _attrs_default_hooks(
+        info: _Info, node: ast.ClassDef, klass: _Class, declared: dict[str, ast.stmt], hooks: list[ast.Attribute]
+    ) -> None:
+        for decorator in hooks:
+            if decorator.attr != "default" or not isinstance(decorator.value, ast.Name):
+                continue
+            key = _mangle(node.name, decorator.value.id)
+            if key not in declared:
+                msg = f"`{klass.name}` has an untraceable attrs default"
+                raise _invalid(msg)
+            # an `init=False` field has no entry, and its default is never consulted
+            if (source := info.fields.get(key)) is not None:
+                info.fields[key] = replace(source, default=True)
 
     def _attrs_default(self, expr: ast.expr, module: _Module) -> bool:
         if self._external_name(expr, module) in {"attrs.NOTHING", "attr.NOTHING"}:

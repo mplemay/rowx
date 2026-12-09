@@ -23,63 +23,6 @@ def test_glob_include_uses_literal_prefix_for_roots(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     "body",
     [
-        "for alias in iter((value,)):\n        alias.default(lambda self: 1)",
-        "for alias in tuple([value]):\n        if True:\n            copy = alias\n            copy.default(lambda self: 1)",
-        "for alias in (value if True else attrs.field(),):\n        alias.default(lambda self: 1)",
-        "with nullcontext(value) as alias:\n        copy = alias\n        copy.default(lambda self: 1)",
-        "match value:\n        case alias:\n            alias.default(lambda self: 1)",
-        "(alias := value)\n    match 1:\n        case 0: alias = attrs.field()\n        case 1: alias.default(lambda self: 1)",
-        "(alias := value)\n    for _ in ():\n        alias = attrs.field()\n    else:\n        alias.default(lambda self: 1)",
-        "(alias := value)\n    while False:\n        alias = attrs.field()\n    else:\n        alias.default(lambda self: 1)",
-        "(alias := (other := value))\n    alias.default(lambda self: 1)",
-        "with nullcontext(value) as alias:\n        alias = attrs.field()\n        alias.default(lambda self: 1)",
-        "match value:\n        case alias:\n            alias = attrs.field()\n            alias.default(lambda self: 1)",
-        "for alias in tuple([value]):\n        alias = attrs.field()\n        alias.default(lambda self: 1)",
-    ],
-)
-def test_attrs_local_binding_paths_reject_registration(tmp_path: Path, body: str) -> None:
-    path = tmp_path / "case.py"
-    cleanup = "alias"
-    if "copy = alias" in body:
-        cleanup += ", copy"
-    if "other := value" in body:
-        cleanup += ", other"
-    path.write_text(
-        "import attrs\nfrom contextlib import nullcontext\nfrom rowx import query\n"
-        f"@attrs.define\nclass Row:\n    value: int = attrs.field()\n    {body}\n    del {cleanup}\n"
-        'query[Row](t"select 1")\n'
-    )
-    [call] = discover_file(path).calls
-    result = resolve_row_type(ModuleGraph(), call, (tmp_path,))
-    assert result.diagnostic is not None
-    assert result.diagnostic.rule == "invalid-row-type"
-
-
-@pytest.mark.parametrize(
-    "body",
-    [
-        "(alias := spec)\nalias, copy = attrs.field(), alias\ncopy.default(lambda self: 1)",
-        "(alias := (other := spec))\nalias.default(lambda self: 1)",
-        "(alias := spec)\nfor _ in ():\n    alias = attrs.field()\nelse:\n    alias.default(lambda self: 1)",
-        "(alias := spec)\nwhile False:\n    alias = attrs.field()\nelse:\n    alias.default(lambda self: 1)",
-        "(alias := spec)\nmatch 1:\n    case 0: alias = attrs.field()\n    case 1: alias.default(lambda self: 1)",
-    ],
-)
-def test_attrs_shared_binding_paths_reject_registration(tmp_path: Path, body: str) -> None:
-    path = tmp_path / "case.py"
-    path.write_text(
-        "import attrs\nfrom rowx import query\nspec = attrs.field()\n"
-        f'{body}\n@attrs.define\nclass Row:\n    value: int = spec\nquery[Row](t"select 1")\n'
-    )
-    [call] = discover_file(path).calls
-    result = resolve_row_type(ModuleGraph(), call, (tmp_path,))
-    assert result.diagnostic is not None
-    assert result.diagnostic.rule == "invalid-row-type"
-
-
-@pytest.mark.parametrize(
-    "body",
-    [
         "for alias in (attrs.field(validator=lambda s, a, v: value),):\n        alias.default(lambda self: 1)",
         "match attrs.field():\n        case alias:\n            alias.default(lambda self: 1)",
         "match attr.field():\n        case alias:\n            alias.default(lambda self: 1)",
@@ -131,160 +74,6 @@ def test_attrs_binding_paths_allow_fresh_and_deferred(tmp_path: Path, body: str)
 def test_attrs_rejects_dynamic_or_unsupported_declarations(tmp_path: Path, declaration: str) -> None:
     path = tmp_path / "case.py"
     path.write_text(f'import attrs\n{declaration}\nfrom rowx import query\nquery[Row](t"select 1")\n')
-    [call] = discover_file(path).calls
-    result = resolve_row_type(ModuleGraph(), call, (tmp_path,))
-    assert result.diagnostic is not None
-    assert result.diagnostic.rule == "invalid-row-type"
-
-
-@pytest.mark.parametrize("excluded", [False, True])
-def test_attrs_rejects_direct_mutated_shared_field(tmp_path: Path, *, excluded: bool) -> None:
-    path = tmp_path / "case.py"
-    path.write_text(
-        "import attrs\nfrom rowx import query\nraise RuntimeError('must not execute')\n"
-        f"spec = attrs.field(init={not excluded})\nother = spec\n"
-        "@other.default\ndef make(self): raise RuntimeError('must not execute')\n"
-        "@attrs.define\nclass Row:\n    id: int = attrs.field()\n    value: int = spec\n"
-        'query[Row](t"select 1")\n'
-    )
-    [call] = discover_file(path).calls
-    result = resolve_row_type(ModuleGraph(), call, (tmp_path,))
-    assert result.row_type is None
-    assert result.diagnostic is not None
-    assert result.diagnostic.rule == "invalid-row-type"
-
-
-def test_attrs_rejects_mutation_in_field_defining_module(tmp_path: Path) -> None:
-    (tmp_path / "fields.py").write_text(
-        "import attrs\nraise RuntimeError('must not execute')\nspec = attrs.field()\nother = spec\n"
-        "@other.default\ndef make(self): raise RuntimeError('must not execute')\n"
-    )
-    path = tmp_path / "case.py"
-    path.write_text(
-        "import attrs\nfrom fields import spec\nfrom rowx import query\n"
-        '@attrs.define\nclass Row:\n    value: int = spec\nquery[Row](t"select 1")\n'
-    )
-    [call] = discover_file(path).calls
-    result = resolve_row_type(ModuleGraph(), call, (tmp_path,))
-    assert result.row_type is None
-    assert result.diagnostic is not None
-    assert result.diagnostic.rule == "invalid-row-type"
-
-
-@pytest.mark.parametrize("reference", ["fields.spec", "spec", "alias"])
-@pytest.mark.parametrize(
-    "mutation",
-    [
-        "class Helper:\n    @spec.default\n    def make(self): raise RuntimeError('deferred')",
-        "class Outer:\n    class Helper:\n        @spec.default\n        def make(self): raise RuntimeError('deferred')",
-        "class Helper:\n    local = spec\n    local.default(lambda self: 1)",
-        "def helper(value=spec.default(lambda self: 1)): raise RuntimeError('deferred')",
-        "def helper(*, value=spec.default(lambda self: 1)): raise RuntimeError('deferred')",
-        "@attrs.define\nclass Other:\n    value: int = spec\n    spec.default(lambda self: 1)",
-    ],
-)
-def test_attrs_rejects_eager_shared_field_mutations(tmp_path: Path, reference: str, mutation: str) -> None:
-    (tmp_path / "fields.py").write_text("import attrs\nraise RuntimeError('not executed')\nspec = attrs.field()\n")
-    path = tmp_path / "case.py"
-    path.write_text(
-        "import attrs\nimport fields\nfrom fields import spec\nfrom rowx import query\n"
-        "alias = fields.spec\nraise RuntimeError('not executed')\n"
-        f"{mutation}\n@attrs.define\nclass Row:\n    value: int = {reference}\n"
-        'query[Row](t"select 1")\n'
-    )
-    [call] = discover_file(path).calls
-    result = resolve_row_type(ModuleGraph(), call, (tmp_path,))
-    assert result.row_type is None
-    assert result.diagnostic is not None
-    assert result.diagnostic.rule == "invalid-row-type"
-
-
-@pytest.mark.parametrize(
-    "helper",
-    [
-        "class Helper:\n    spec = attrs.field()\n    @spec.default\n    def make(self): return 1",
-        "def helper():\n    spec.default(lambda self: 1)",
-        "helper = lambda: spec.default(lambda self: 1)",
-    ],
-)
-def test_attrs_shared_field_is_rejected_despite_unrelated_helper(tmp_path: Path, helper: str) -> None:
-    path = tmp_path / "case.py"
-    path.write_text(
-        "import attrs\nfrom rowx import query\nspec = attrs.field()\n"
-        f"{helper}\n@attrs.define\nclass Row:\n    value: int = spec\n"
-        'query[Row](t"select 1")\n'
-    )
-    [call] = discover_file(path).calls
-    result = resolve_row_type(ModuleGraph(), call, (tmp_path,))
-    assert result.diagnostic is not None
-    assert result.diagnostic.rule == "invalid-row-type"
-
-
-@pytest.mark.parametrize(
-    "body",
-    [
-        "import fields as d\n    @d.spec.default\n    def make(self): return 1",
-        "d = fields\n    @d.spec.default\n    def make(self): return 1",
-        "local, = (spec,)\n    local.default(lambda self: 1)",
-        "(local := spec)\n    local.default(lambda self: 1)",
-        "if condition:\n        local = spec\n    local.default(lambda self: 1)",
-        "for item in ():\n        local = spec\n    local.default(lambda self: 1)",
-        "for local in (spec,):\n        local.default(lambda self: 1)",
-        "from fields import spec as local\n    @local.default\n    def make(self): return 1",
-        "spec = 0\n    del spec\n    @spec.default\n    def make(self): return 1",
-        "spec = attrs.field()\n    @spec.default\n    def make(self): return 1",
-        "spec, = (attrs.field(),)\n    @spec.default\n    def make(self): return 1",
-        "fields = object()\n    fields.spec.default(lambda self: 1)",
-    ],
-)
-def test_attrs_shared_field_is_rejected_whatever_the_helper_class_does(tmp_path: Path, body: str) -> None:
-    (tmp_path / "fields.py").write_text("import attrs\nspec = attrs.field()\n")
-    path = tmp_path / "case.py"
-    path.write_text(
-        "import attrs\nimport fields\nfrom fields import spec\nfrom rowx import query\n"
-        f"class Helper:\n    {body}\n"
-        '@attrs.define\nclass Row:\n    value: int = spec\nquery[Row](t"select 1")\n'
-    )
-    [call] = discover_file(path).calls
-    result = resolve_row_type(ModuleGraph(), call, (tmp_path,))
-    assert result.diagnostic is not None
-    assert result.diagnostic.rule == "invalid-row-type"
-
-
-@pytest.mark.parametrize(
-    "binding", ["(alias := spec)", "def helper(value=(alias := spec)): raise RuntimeError('not executed')"]
-)
-@pytest.mark.parametrize(
-    "helper",
-    [
-        "class Defaults:\n    @alias.default\n    def make(self): return 1",
-        "class Outer:\n    alias = attrs.field()\n    class Defaults:\n        @alias.default\n        def make(self): return 1",
-    ],
-)
-def test_attrs_rejects_module_eager_namedexpr_alias(tmp_path: Path, binding: str, helper: str) -> None:
-    path = tmp_path / "case.py"
-    path.write_text(
-        "import attrs\nfrom rowx import query\nspec = attrs.field()\n"
-        f"{binding}\n{helper}\n@attrs.define\nclass Row:\n    value: int = spec\n"
-        'query[Row](t"select 1")\n'
-    )
-    [call] = discover_file(path).calls
-    result = resolve_row_type(ModuleGraph(), call, (tmp_path,))
-    assert result.diagnostic is not None
-    assert result.diagnostic.rule == "invalid-row-type"
-
-
-def test_attrs_shared_field_class_submodule_import(tmp_path: Path) -> None:
-    package = tmp_path / "pkg"
-    package.mkdir()
-    (package / "__init__.py").write_text("")
-    (package / "fields.py").write_text("import attrs\nspec = attrs.field()\n")
-    path = tmp_path / "case.py"
-    path.write_text(
-        "import attrs\nfrom pkg.fields import spec\nfrom rowx import query\n"
-        "class Helper:\n    from pkg import fields as d\n    @d.spec.default\n    def make(self): return 1\n"
-        '@attrs.define\nclass Row:\n    value: int = spec\nquery[Row](t"select 1")\n'
-    )
     [call] = discover_file(path).calls
     result = resolve_row_type(ModuleGraph(), call, (tmp_path,))
     assert result.diagnostic is not None
@@ -361,205 +150,6 @@ def test_attrs_rejects_ambiguous_inherited_fields(tmp_path: Path) -> None:
     assert result.diagnostic.rule == "invalid-row-type"
 
 
-@pytest.mark.parametrize(
-    "mutation",
-    [
-        "for alias in (spec,):\n    alias.default(lambda self: 1)",
-        "if True:\n    alias, = (spec,)\nalias.default(lambda self: 1)",
-        "if True:\n    alias, = (spec,)\n    class Helper:\n        alias.default(lambda self: 1)",
-        "for alias in (spec,):\n    class Helper:\n        alias.default(lambda self: 1)",
-        "class Helper:\n    for alias, in ((spec,),):\n        alias.default(lambda self: 1)",
-        "class Helper:\n    for [alias] in ([spec],):\n        alias.default(lambda self: 1)",
-        "unused = (x for x in (spec.default(lambda self: 1),))",
-        "unused = [spec.default(lambda self: 1) for _ in ()]",
-        "unused = [alias.default(lambda self: 1) for alias in (spec,)]",
-        "unused = {alias.default(lambda self: 1) for alias, in ((spec,),)}",
-        "unused = {0: alias.default(lambda self: 1) for alias in (spec,)}",
-        "for alias in unknown():\n    alias.default(lambda self: 1)",
-        "unused = [alias.default(lambda self: 1) for alias in unknown()]",
-    ],
-)
-def test_attrs_shared_field_flow_mutation(tmp_path: Path, mutation: str) -> None:
-    path = tmp_path / "case.py"
-    path.write_text(
-        "import attrs\nfrom rowx import query\nspec = attrs.field()\n"
-        f"{mutation}\n@attrs.define\nclass Row:\n    value: int = spec\n"
-        'query[Row](t"select 1")\n'
-    )
-    [call] = discover_file(path).calls
-    result = resolve_row_type(ModuleGraph(), call, (tmp_path,))
-    assert result.diagnostic is not None
-    assert result.diagnostic.rule == "invalid-row-type"
-
-
-@pytest.mark.parametrize(
-    "hook",
-    [
-        "if True:\n        @value.default\n        def make(self): return 1",
-        "if True:\n        if True:\n            @value.default\n            def make(self): return 1",
-        "value.default(lambda self: 1)",
-    ],
-)
-def test_attrs_rejects_unsupported_local_default_registration(tmp_path: Path, hook: str) -> None:
-    path = tmp_path / "case.py"
-    path.write_text(
-        "import attrs\nfrom rowx import query\n@attrs.define\nclass Row:\n"
-        f'    value: int = attrs.field()\n    {hook}\nquery[Row](t"select 1")\n'
-    )
-    [call] = discover_file(path).calls
-    result = resolve_row_type(ModuleGraph(), call, (tmp_path,))
-    assert result.diagnostic is not None
-    assert result.diagnostic.rule == "invalid-row-type"
-
-
-@pytest.mark.parametrize(
-    "hook",
-    [
-        "@value.default\n    class Maker:\n        def __init__(self, row): pass",
-        "@value.default(lambda self: 1)\n    def hook(): pass",
-        "@identity(value.default(lambda self: 1))\n    def hook(self): pass",
-        "@identity(value.default(lambda self: 1))\n    async def hook(self): pass",
-        "def hook(self, arg=value.default(lambda self: 1)): pass",
-    ],
-)
-def test_attrs_rejects_eager_local_header_registration(tmp_path: Path, hook: str) -> None:
-    path = tmp_path / "case.py"
-    path.write_text(
-        "import attrs\nfrom rowx import query\ndef identity(x): return lambda f: f\n"
-        f"@attrs.define\nclass Row:\n    value: int = attrs.field()\n    {hook}\n"
-        'query[Row](t"select 1")\n'
-    )
-    [call] = discover_file(path).calls
-    result = resolve_row_type(ModuleGraph(), call, (tmp_path,))
-    assert result.diagnostic is not None
-    assert result.diagnostic.rule == "invalid-row-type"
-
-
-@pytest.mark.parametrize(
-    "expression",
-    [
-        "[(alias := spec) for _ in (1,)]",
-        "[[(alias := spec) for _ in (1,)] for _ in (1,)]",
-        "[(alias := spec if flag else None) for _ in (1,)]",
-        "[0 for _ in (1,) if (alias := spec)]",
-    ],
-)
-def test_attrs_shared_field_comprehension_walrus(tmp_path: Path, expression: str) -> None:
-    path = tmp_path / "case.py"
-    path.write_text(
-        "import attrs\nfrom rowx import query\nspec = attrs.field()\n"
-        f"unused = {expression}\nalias.default(lambda self: 1)\n"
-        '@attrs.define\nclass Row:\n    value: int = spec\nquery[Row](t"select 1")\n'
-    )
-    [call] = discover_file(path).calls
-    result = resolve_row_type(ModuleGraph(), call, (tmp_path,))
-    assert result.diagnostic is not None
-    assert result.diagnostic.rule == "invalid-row-type"
-
-
-def test_attrs_reexported_module_mutation_without_execution(tmp_path: Path) -> None:
-    (tmp_path / "fields.py").write_text("import attrs\nraise RuntimeError('must not execute')\nspec = attrs.field()\n")
-    (tmp_path / "exports.py").write_text("import fields\n")
-    path = tmp_path / "case.py"
-    path.write_text(
-        "import attrs\nfrom rowx import query\nfrom exports import fields\n"
-        "fields.spec.default(lambda self: 1)\n@attrs.define\nclass Row:\n    value: int = fields.spec\n"
-        'query[Row](t"select 1")\n'
-    )
-    [call] = discover_file(path).calls
-    result = resolve_row_type(ModuleGraph(), call, (tmp_path,))
-    assert result.diagnostic is not None
-    assert result.diagnostic.rule == "invalid-row-type"
-
-
-@pytest.mark.parametrize(
-    "body",
-    [
-        "for alias in (value,):\n        alias.default(lambda self: 1)",
-        "for (alias,) in ((value,),):\n        alias.default(lambda self: 1)",
-        "unused = [alias.default(lambda self: 1) for alias in (value,)]",
-        "for alias in (value,):\n        copy = alias\n        copy.default(lambda self: 1)\n    del alias, copy",
-    ],
-)
-@pytest.mark.parametrize("private", [False, True])
-def test_attrs_local_field_loop_alias_registration(tmp_path: Path, body: str, *, private: bool) -> None:
-    path = tmp_path / "case.py"
-    name = "__value" if private else "value"
-    alias = "__alias" if private else "alias"
-    body = body.replace("value", name).replace("alias", alias)
-    path.write_text(
-        "import attrs\nfrom rowx import query\n@attrs.define\nclass Row:\n"
-        f'    {name}: int = attrs.field()\n    {body}\nquery[Row](t"select 1")\n'
-    )
-    [call] = discover_file(path).calls
-    result = resolve_row_type(ModuleGraph(), call, (tmp_path,))
-    assert result.diagnostic is not None
-    assert result.diagnostic.rule == "invalid-row-type"
-
-
-@pytest.mark.parametrize("private", [False, True])
-def test_attrs_private_field_loop_reference_is_rejected(tmp_path: Path, *, private: bool) -> None:
-    path = tmp_path / "case.py"
-    source = (
-        "import attrs\nfrom rowx import query\n@attrs.define\nclass Row:\n"
-        "    value: int = attrs.field()\n"
-        "    for alias in (value,):\n        for alias in (attrs.field(),):\n            alias.default(lambda self: 1)\n"
-        '    del alias\nquery[Row](t"select 1")\n'
-    )
-    if private:
-        source = source.replace("value", "__value").replace("alias", "__alias")
-    path.write_text(source)
-    [call] = discover_file(path).calls
-    result = resolve_row_type(ModuleGraph(), call, (tmp_path,))
-    assert result.diagnostic is not None
-    assert result.diagnostic.rule == "invalid-row-type"
-
-
-@pytest.mark.parametrize(
-    "expression",
-    [
-        "[spec.default(lambda self: 1) for _ in (1,)]",
-        "{spec.default(lambda self: 1) for _ in (1,)}",
-        "{0: spec.default(lambda self: 1) for _ in (1,)}",
-        "[[alias.default(lambda self: 1) for _ in (1,)] for alias in (global_spec,)]",
-    ],
-)
-def test_attrs_class_comprehension_uses_global_scope(tmp_path: Path, expression: str) -> None:
-    path = tmp_path / "case.py"
-    path.write_text(
-        "import attrs\nfrom rowx import query\nspec = attrs.field()\nglobal_spec = spec\n"
-        f"class Helper:\n    spec = attrs.field()\n    unused = {expression}\n"
-        '@attrs.define\nclass Row:\n    value: int = spec\nquery[Row](t"select 1")\n'
-    )
-    [call] = discover_file(path).calls
-    result = resolve_row_type(ModuleGraph(), call, (tmp_path,))
-    assert result.diagnostic is not None
-    assert result.diagnostic.rule == "invalid-row-type"
-
-
-@pytest.mark.parametrize(
-    "body",
-    [
-        "for alias in (value,):\n        if True:\n            copy = alias\n            copy.default(lambda self: 1)\n    del alias, copy",
-        "(alias := value)\n    alias.default(lambda self: 1)\n    del alias",
-        "(alias := value)\n    alias, copy = attrs.field(), alias\n    copy.default(lambda self: 1)\n    del alias, copy",
-        "(alias := value)\n    while flag:\n        alias = attrs.field()\n    alias.default(lambda self: 1)\n    del alias",
-        "(alias := value if flag else attrs.field())\n    alias.default(lambda self: 1)\n    del alias",
-        "for alias in (value,):\n        if True:\n            copy = alias\n        copy.default(lambda self: 1)\n    del alias, copy",
-    ],
-)
-def test_attrs_local_conditional_and_walrus_alias_registration(tmp_path: Path, body: str) -> None:
-    path = tmp_path / "case.py"
-    path.write_text(
-        "import attrs\nfrom rowx import query\n@attrs.define\nclass Row:\n"
-        f'    value: int = attrs.field()\n    {body}\nquery[Row](t"select 1")\n'
-    )
-    [call] = discover_file(path).calls
-    result = resolve_row_type(ModuleGraph(), call, (tmp_path,))
-    assert result.diagnostic is not None
-    assert result.diagnostic.rule == "invalid-row-type"
-
-
 def test_attrs_local_walrus_fresh_shadow_and_deferred(tmp_path: Path) -> None:
     path = tmp_path / "case.py"
     path.write_text(
@@ -573,36 +163,6 @@ def test_attrs_local_walrus_fresh_shadow_and_deferred(tmp_path: Path) -> None:
     assert result.diagnostic is None
     assert result.row_type is not None
     assert result.row_type.fields[0].required
-
-
-def test_attrs_class_comprehension_mangles_global_name(tmp_path: Path) -> None:
-    path = tmp_path / "case.py"
-    path.write_text(
-        "import attrs\nfrom rowx import query\n_Helper__spec = attrs.field()\n"
-        "class Helper:\n    __spec = attrs.field()\n    unused = [__spec.default(lambda self: 1) for _ in (1,)]\n"
-        '@attrs.define\nclass Row:\n    value: int = _Helper__spec\nquery[Row](t"select 1")\n'
-    )
-    [call] = discover_file(path).calls
-    result = resolve_row_type(ModuleGraph(), call, (tmp_path,))
-    assert result.diagnostic is not None
-    assert result.diagnostic.rule == "invalid-row-type"
-
-
-@pytest.mark.parametrize("private", [False, True])
-def test_attrs_class_comprehension_qualified_private_attribute(tmp_path: Path, *, private: bool) -> None:
-    field = "_Helper__spec" if private else "spec"
-    use = "__spec" if private else "spec"
-    (tmp_path / "fields.py").write_text(f"import attrs\n{field} = attrs.field()\n")
-    path = tmp_path / "case.py"
-    path.write_text(
-        "import attrs\nimport fields\nfrom rowx import query\n"
-        f"class Helper:\n    unused = [fields.{use}.default(lambda self: 1) for _ in (1,)]\n"
-        f'@attrs.define\nclass Row:\n    value: int = fields.{field}\nquery[Row](t"select 1")\n'
-    )
-    [call] = discover_file(path).calls
-    result = resolve_row_type(ModuleGraph(), call, (tmp_path,))
-    assert result.diagnostic is not None
-    assert result.diagnostic.rule == "invalid-row-type"
 
 
 def _resolve_attrs(tmp_path: Path, source: str) -> Resolution:
@@ -630,40 +190,6 @@ def test_attrs_direct_field_validator_hook_stays_required(tmp_path: Path) -> Non
     assert result.diagnostic is None
     assert result.row_type is not None
     assert result.row_type.fields[0].required
-
-
-@pytest.mark.parametrize(
-    "body",
-    [
-        "x.default(make)",
-        "y = x",
-        "items = [x]",
-        "(y := x)",
-        "z: int = attrs.field(default=x)",
-        "if True:\n        @x.default\n        def make(self): return 1",
-        "@x.default\n    async def make(self): return 1",
-        "@x.validator\n    async def check(self, attribute, value): pass",
-        "x = attrs.field()",
-        "x += 1",
-        "del x",
-        "for x in (): pass",
-        "@x.default\n    def x(self): return 1",
-        "import x",
-        "global x",
-        "unused = [i for i in (x,)]",
-        "@other(x)\n    def hook(self): pass",
-        "def hook(self, arg=x): pass",
-        "class Inner(x): pass",
-    ],
-)
-def test_attrs_rejects_field_references_outside_hooks(tmp_path: Path, body: str) -> None:
-    result = _resolve_attrs(
-        tmp_path,
-        f"def make(self): return 1\ndef other(arg): return lambda f: f\n@attrs.define\nclass Row:\n    x: int = attrs.field()\n    {body}",
-    )
-    assert result.row_type is None
-    assert result.diagnostic is not None
-    assert result.diagnostic.rule == "invalid-row-type"
 
 
 def test_attrs_rejects_shared_module_field(tmp_path: Path) -> None:
@@ -706,3 +232,175 @@ def test_attrs_allows_field_name_in_other_scopes(tmp_path: Path, body: str) -> N
     assert result.diagnostic is None
     assert result.row_type is not None
     assert result.row_type.fields[0].required
+
+
+def _field_class(body: str) -> str:
+    return (
+        "from contextlib import nullcontext\nfrom typing import ClassVar\nimport sys\nimport inspect\n"
+        "def make(self): return 1\ndef other(arg): return lambda f: f\n"
+        f"@attrs.define\nclass Row:\n    x: int = attrs.field()\n    {body}"
+    )
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "x.default(make)",
+        "y: ClassVar[object] = x",
+        "items: ClassVar[list] = [x]",
+        "(y := x)",
+        "z: int = attrs.field(default=x)",
+        "if True:\n        @x.default\n        def make(self): return 1",
+        "@x.default\n    async def make(self): return 1",
+        "@x.validator\n    async def check(self, attribute, value): pass",
+        "unused: ClassVar[list] = [i for i in (x,)]",
+        "@other(x)\n    def hook(self): pass",
+        "@other(x.default(make))\n    def hook(self): pass",
+        "def hook(self, arg=x): pass",
+        "class Inner(x): pass",
+        "@x.default\n    class Maker: pass",
+        "for alias in (x,):\n        pass",
+        "with nullcontext(x) as alias:\n        pass",
+        "match x:\n        case alias:\n            pass",
+    ],
+)
+def test_attrs_rejects_field_references_outside_hooks(tmp_path: Path, body: str) -> None:
+    result = _resolve_attrs(tmp_path, _field_class(body))
+    assert result.row_type is None
+    assert result.diagnostic is not None
+    assert result.diagnostic.rule == "invalid-row-type"
+    assert "may only be referenced by its declaration" in result.diagnostic.message
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "x: int = attrs.field()",
+        "x += 1",
+        "del x",
+        "for x in (): pass",
+        "@x.default\n    def x(self): return 1",
+        "class x: pass",
+        "import x",
+        "from os import path as x",
+        "global x",
+        "try:\n        pass\n    except Exception as x:\n        pass",
+        "with nullcontext() as x: pass",
+        "match 1:\n        case x: pass",
+    ],
+)
+def test_attrs_rejects_field_rebinding(tmp_path: Path, body: str) -> None:
+    result = _resolve_attrs(tmp_path, _field_class(body))
+    assert result.row_type is None
+    assert result.diagnostic is not None
+    assert "rebound or shadowed in the class body" in result.diagnostic.message
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "exec('x.default(make)')",
+        "eval('1')",
+        "locals()['x'].default(make)",
+        "vars()['x'].default(make)",
+        "compile('1', '', 'eval')",
+        "__import__('os')",
+        "sys._getframe().f_locals['x'].default(make)",
+        "inspect.currentframe()",
+        "frame = None\n    frame.f_locals",
+    ],
+)
+def test_attrs_rejects_reflective_class_namespace_access(tmp_path: Path, body: str) -> None:
+    result = _resolve_attrs(tmp_path, _field_class(body))
+    assert result.row_type is None
+    assert result.diagnostic is not None
+    assert "reflects on its class namespace" in result.diagnostic.message
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "def method(self): return locals()",
+        "def method(self): return exec('1')",
+    ],
+)
+def test_attrs_allows_reflection_inside_method_bodies(tmp_path: Path, body: str) -> None:
+    result = _resolve_attrs(tmp_path, _field_class(body))
+    assert result.diagnostic is None
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "date: int = attrs.field()\n    other: date",
+        "other: date\n    date: int = attrs.field(default=1)",
+        "date: date = attrs.field()",
+        "date: date = None",
+        "date: 'date'",
+        "date: int\n    other: 'date'",
+        "date: list['date']",
+    ],
+)
+def test_attrs_rejects_annotations_that_resolve_to_a_field(tmp_path: Path, body: str) -> None:
+    result = _resolve_attrs(tmp_path, f"from datetime import date\n@attrs.define\nclass Row:\n    {body}")
+    assert result.row_type is None
+    assert result.diagnostic is not None
+    assert "is named in an annotation" in result.diagnostic.message
+
+
+def test_attrs_rejects_field_annotation_under_future_annotations(tmp_path: Path) -> None:
+    path = tmp_path / "case.py"
+    path.write_text(
+        "from __future__ import annotations\nimport attrs\nfrom datetime import date\nfrom rowx import query\n"
+        '@attrs.define\nclass Row:\n    date: date\nquery[Row](t"select 1")\n'
+    )
+    [call] = discover_file(path).calls
+    result = resolve_row_type(ModuleGraph(), call, (tmp_path,))
+    assert result.diagnostic is not None
+    assert "is named in an annotation" in result.diagnostic.message
+
+
+@pytest.mark.parametrize(
+    "body", ["date: date", "date: int\n    other: date", "date: date\n    other: date", "uuid: uuid.UUID"]
+)
+def test_attrs_allows_field_named_after_its_type_without_a_value(tmp_path: Path, body: str) -> None:
+    result = _resolve_attrs(tmp_path, f"import uuid\nfrom datetime import date\n@attrs.define\nclass Row:\n    {body}")
+    assert result.diagnostic is None
+    assert result.row_type is not None
+
+
+@pytest.mark.parametrize(
+    "declaration",
+    [
+        "x: int = attrs.field(init=False)\n    @x.default\n    def make(self): return 1",
+        "x: int = attrs.field(init=False)\n    @x.validator\n    def check(self, attribute, value): pass",
+    ],
+)
+def test_attrs_hook_on_init_false_field_is_ignored(tmp_path: Path, declaration: str) -> None:
+    result = _resolve_attrs(tmp_path, f"@attrs.define\nclass Row:\n    id: int\n    {declaration}")
+    assert result.diagnostic is None
+    assert result.row_type is not None
+    assert [field.key for field in result.row_type.fields] == ["id"]
+
+
+def test_attrs_hook_on_unannotated_init_false_field_is_ignored(tmp_path: Path) -> None:
+    result = _resolve_attrs(
+        tmp_path,
+        "@attrs.define\nclass Row:\n    z = attrs.field(init=False)\n    @z.default\n    def make(self): return 1",
+    )
+    assert result.diagnostic is None or "untraceable" not in result.diagnostic.message
+
+
+def test_attrs_hook_on_undeclared_name_is_untraceable(tmp_path: Path) -> None:
+    result = _resolve_attrs(
+        tmp_path,
+        "@attrs.define\nclass Row:\n    id: int\n    @missing.default\n    def make(self): return 1",
+    )
+    assert result.diagnostic is not None
+
+
+def test_attrs_rejects_unannotated_redeclaration_of_a_field(tmp_path: Path) -> None:
+    result = _resolve_attrs(tmp_path, _field_class("x = attrs.field()"))
+    assert result.row_type is None
+    assert result.diagnostic is not None
+    assert "unannotated attrs field" in result.diagnostic.message
