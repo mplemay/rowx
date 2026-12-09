@@ -7,6 +7,7 @@ from rowx.check.discover import discover_file
 from rowx.check.resolve import ModuleGraph, Resolution, resolve_row_type, roots_for
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
 
 
@@ -29,7 +30,7 @@ def test_glob_include_uses_literal_prefix_for_roots(tmp_path: Path) -> None:
         "def later():\n        (alias := (other := value))\n        alias.default(lambda self: 1)",
     ],
 )
-def test_attrs_binding_paths_allow_fresh_and_deferred(tmp_path: Path, body: str) -> None:
+def test_attrs_allows_default_calls_on_unrelated_local_objects(tmp_path: Path, body: str) -> None:
     path = tmp_path / "case.py"
     cleanup = "" if body.startswith("def later") else "    del alias\n"
     path.write_text(
@@ -44,40 +45,86 @@ def test_attrs_binding_paths_allow_fresh_and_deferred(tmp_path: Path, body: str)
 
 
 @pytest.mark.parametrize(
-    "declaration",
+    ("declaration", "message"),
     [
-        "@attrs.define(field_transformer=transform)\nclass Row:\n    value: int",
-        "@attrs.define(init=dynamic)\nclass Row:\n    value: int",
-        "@attrs.define(kw_only=dynamic)\nclass Row:\n    value: int",
-        "@attrs.define(**options)\nclass Row:\n    value: int",
-        "@attrs.define(collect_by_mro=False)\nclass Row:\n    value: int",
-        "@attrs.define\nclass Row:\n    value: int = attrs.field(init=dynamic)",
-        "@attrs.define\nclass Row:\n    value: int = attrs.field(alias=dynamic)",
-        "@attrs.define\nclass Row:\n    a: int = attrs.field(alias='same')\n    b: int = attrs.field(alias='same')",
-        "@attrs.define\nclass Row:\n    value: int = attrs.field(default=dynamic)",
-        "maybe_factory = int if dynamic else None\n@attrs.define\nclass Row:\n    value: int = attrs.field(factory=maybe_factory)",
-        "def erase(fn): return None\n@erase\ndef make(): return 1\n@attrs.define\nclass Row:\n    value: int = attrs.field(factory=make)",
-        "@attrs.define\nclass Row:\n    value: int\n    hidden = attrs.field(init=False, default=1)",
-        "@attrs.define\nclass Base:\n    hidden = attrs.field()\n@attrs.define\nclass Row(Base):\n    value: int",
-        "def convert(value): return value\n@attrs.define\nclass Row:\n    value: int = attrs.field(converter=convert)",
-        "def erase(cls): return None\n@erase\nclass Factory: pass\n@attrs.define\nclass Row:\n    value: int = attrs.field(factory=Factory)",
-        "class Meta(type):\n    def __new__(meta, name, bases, namespace): return None\nclass Factory(metaclass=Meta): pass\n@attrs.define\nclass Row:\n    value: int = attrs.field(factory=Factory)",
-        "class Meta(type): pass\nclass Base(metaclass=Meta): pass\nclass Factory(Base): pass\n@attrs.define\nclass Row:\n    value: int = attrs.field(factory=Factory)",
-        "import attr\n@attrs.define\nclass Row:\n    value: int = attr.ib()\n    hidden = attr.attrib()",
-        "@attrs.define\nclass Row:\n    value: int = attrs.field()\n    hidden = make_field()",
-        "spec = attrs.field()\n@attrs.define\nclass Row:\n    value: int = attrs.field()\n    hidden = spec",
-        "import attr\nfield_alias = attr.ib\n@attrs.define\nclass Base:\n    hidden = field_alias()\n@attrs.define\nclass Row(Base):\n    value: int",
-        "import attr\n@attrs.define\nclass Row:\n    value: int\n    hidden = attr.ib(init=False)",
-        "@attrs.define\nclass Row:\n    value: int\n    def __init__(self, value): self.value = value",
+        ("@attrs.define(field_transformer=transform)\nclass Row:\n    value: int", "`field_transformer` option"),
+        ("@attrs.define(init=dynamic)\nclass Row:\n    value: int", "`init` option"),
+        ("@attrs.define(kw_only=dynamic)\nclass Row:\n    value: int", "`kw_only` option"),
+        ("@attrs.define(**options)\nclass Row:\n    value: int", "takes `**` arguments"),
+        ("@attrs.define(collect_by_mro=False)\nclass Row:\n    value: int", "`collect_by_mro` option"),
+        ("@attrs.define\nclass Row:\n    value: int = attrs.field(init=dynamic)", "init isn't a literal boolean"),
+        ("@attrs.define\nclass Row:\n    value: int = attrs.field(alias=dynamic)", "dynamic alias"),
+        (
+            "@attrs.define\nclass Row:\n    a: int = attrs.field(alias='same')\n    b: int = attrs.field(alias='same')",
+            "invalid or duplicate constructor names",
+        ),
+        ("@attrs.define\nclass Row:\n    value: int = attrs.field(default=dynamic)", "dynamic default"),
+        (
+            "maybe_factory = int if dynamic else None\n@attrs.define\nclass Row:\n    value: int = attrs.field(factory=maybe_factory)",
+            "indeterminate factory",
+        ),
+        (
+            "def erase(fn): return None\n@erase\ndef make(): return 1\n@attrs.define\nclass Row:\n    value: int = attrs.field(factory=make)",
+            "indeterminate factory",
+        ),
+        (
+            "@attrs.define\nclass Row:\n    value: int\n    hidden = attrs.field(init=False, default=1)",
+            "collection fallback",
+        ),
+        (
+            "@attrs.define\nclass Base:\n    hidden = attrs.field()\n@attrs.define\nclass Row(Base):\n    value: int",
+            "unannotated attrs field",
+        ),
+        (
+            "def convert(value): return value\n@attrs.define\nclass Row:\n    value: int = attrs.field(converter=convert)",
+            "unsupported converter signature",
+        ),
+        (
+            "def erase(cls): return None\n@erase\nclass Factory: pass\n@attrs.define\nclass Row:\n    value: int = attrs.field(factory=Factory)",
+            "indeterminate factory",
+        ),
+        (
+            "class Meta(type):\n    def __new__(meta, name, bases, namespace): return None\nclass Factory(metaclass=Meta): pass\n@attrs.define\nclass Row:\n    value: int = attrs.field(factory=Factory)",
+            "indeterminate factory",
+        ),
+        (
+            "class Meta(type): pass\nclass Base(metaclass=Meta): pass\nclass Factory(Base): pass\n@attrs.define\nclass Row:\n    value: int = attrs.field(factory=Factory)",
+            "indeterminate factory",
+        ),
+        (
+            "import attr\n@attrs.define\nclass Row:\n    value: int = attr.ib()\n    hidden = attr.attrib()",
+            "unannotated attrs field",
+        ),
+        (
+            "@attrs.define\nclass Row:\n    value: int = attrs.field()\n    hidden = make_field()",
+            "untraceable attrs collection declaration",
+        ),
+        (
+            "spec = attrs.field()\n@attrs.define\nclass Row:\n    value: int = attrs.field()\n    hidden = spec",
+            "uses a shared attrs field",
+        ),
+        (
+            "import attr\nfield_alias = attr.ib\n@attrs.define\nclass Base:\n    hidden = field_alias()\n@attrs.define\nclass Row(Base):\n    value: int",
+            "unannotated attrs field",
+        ),
+        (
+            "import attr\n@attrs.define\nclass Row:\n    value: int\n    hidden = attr.ib(init=False)",
+            "collection fallback",
+        ),
+        (
+            "@attrs.define\nclass Row:\n    value: int\n    def __init__(self, value): self.value = value",
+            "custom constructor",
+        ),
     ],
 )
-def test_attrs_rejects_dynamic_or_unsupported_declarations(tmp_path: Path, declaration: str) -> None:
+def test_attrs_rejects_dynamic_or_unsupported_declarations(tmp_path: Path, declaration: str, message: str) -> None:
     path = tmp_path / "case.py"
     path.write_text(f'import attrs\n{declaration}\nfrom rowx import query\nquery[Row](t"select 1")\n')
     [call] = discover_file(path).calls
     result = resolve_row_type(ModuleGraph(), call, (tmp_path,))
     assert result.diagnostic is not None
     assert result.diagnostic.rule == "invalid-row-type"
+    assert message in result.diagnostic.message
 
 
 @pytest.mark.parametrize("reference", ["converters.convert", "convert", "alias"])
@@ -148,21 +195,7 @@ def test_attrs_rejects_ambiguous_inherited_fields(tmp_path: Path) -> None:
     result = resolve_row_type(ModuleGraph(), call, (tmp_path,))
     assert result.diagnostic is not None
     assert result.diagnostic.rule == "invalid-row-type"
-
-
-def test_attrs_local_walrus_fresh_shadow_and_deferred(tmp_path: Path) -> None:
-    path = tmp_path / "case.py"
-    path.write_text(
-        "import attrs\nfrom rowx import query\n@attrs.define\nclass Row:\n"
-        "    value: int = attrs.field()\n    (alias := attrs.field())\n    alias.default(lambda self: 1)\n"
-        "    (lambda: (other := value))\n    (value.default(lambda self: 1) for _ in ())\n"
-        '    del alias\nquery[Row](t"select 1")\n'
-    )
-    [call] = discover_file(path).calls
-    result = resolve_row_type(ModuleGraph(), call, (tmp_path,))
-    assert result.diagnostic is None
-    assert result.row_type is not None
-    assert result.row_type.fields[0].required
+    assert "inherits ambiguous attrs field `value`" in result.diagnostic.message
 
 
 def _resolve_attrs(tmp_path: Path, source: str) -> Resolution:
@@ -236,7 +269,7 @@ def test_attrs_allows_field_name_in_other_scopes(tmp_path: Path, body: str) -> N
 
 def _field_class(body: str) -> str:
     return (
-        "from contextlib import nullcontext\nfrom typing import ClassVar\nimport sys\nimport inspect\n"
+        "from contextlib import nullcontext\nfrom typing import ClassVar\nimport builtins\nimport sys\nimport inspect\n"
         "def make(self): return 1\ndef other(arg): return lambda f: f\n"
         f"@attrs.define\nclass Row:\n    x: int = attrs.field()\n    {body}"
     )
@@ -303,8 +336,10 @@ def test_attrs_rejects_field_rebinding(tmp_path: Path, body: str) -> None:
         "eval('1')",
         "locals()['x'].default(make)",
         "vars()['x'].default(make)",
-        "compile('1', '', 'eval')",
-        "__import__('os')",
+        "builtins.exec('1')",
+        "builtins.eval('1')",
+        "builtins.vars()",
+        "builtins.locals()",
         "sys._getframe().f_locals['x'].default(make)",
         "inspect.currentframe()",
         "frame = None\n    frame.f_locals",
@@ -322,9 +357,11 @@ def test_attrs_rejects_reflective_class_namespace_access(tmp_path: Path, body: s
     [
         "def method(self): return locals()",
         "def method(self): return exec('1')",
+        "unused: ClassVar[object] = compile('1', '', 'eval')",
+        "unused: ClassVar[object] = __import__('os')",
     ],
 )
-def test_attrs_allows_reflection_inside_method_bodies(tmp_path: Path, body: str) -> None:
+def test_attrs_allows_reflection_outside_the_namespace_or_in_method_bodies(tmp_path: Path, body: str) -> None:
     result = _resolve_attrs(tmp_path, _field_class(body))
     assert result.diagnostic is None
 
@@ -383,24 +420,143 @@ def test_attrs_hook_on_init_false_field_is_ignored(tmp_path: Path, declaration: 
     assert [field.key for field in result.row_type.fields] == ["id"]
 
 
-def test_attrs_hook_on_unannotated_init_false_field_is_ignored(tmp_path: Path) -> None:
-    result = _resolve_attrs(
-        tmp_path,
-        "@attrs.define\nclass Row:\n    z = attrs.field(init=False)\n    @z.default\n    def make(self): return 1",
-    )
-    assert result.diagnostic is None or "untraceable" not in result.diagnostic.message
-
-
 def test_attrs_hook_on_undeclared_name_is_untraceable(tmp_path: Path) -> None:
     result = _resolve_attrs(
         tmp_path,
         "@attrs.define\nclass Row:\n    id: int\n    @missing.default\n    def make(self): return 1",
     )
     assert result.diagnostic is not None
+    assert "untraceable attrs default" in result.diagnostic.message
 
 
 def test_attrs_rejects_unannotated_redeclaration_of_a_field(tmp_path: Path) -> None:
     result = _resolve_attrs(tmp_path, _field_class("x = attrs.field()"))
     assert result.row_type is None
     assert result.diagnostic is not None
-    assert "unannotated attrs field" in result.diagnostic.message
+    assert "rebound or shadowed in the class body" in result.diagnostic.message
+
+
+@pytest.mark.parametrize(
+    "declaration",
+    [
+        "x: int = attrs.field(default=1)\n    @x.default\n    def make(self): return 2",
+        "x: int = attrs.field(factory=int)\n    @x.default\n    def make(self): return 2",
+        "x: int = attrs.field()\n    @x.default\n    def one(self): return 1\n    @x.default\n    def two(self): return 2",
+    ],
+)
+def test_attrs_rejects_two_defaults_on_one_field(tmp_path: Path, declaration: str) -> None:
+    result = _resolve_attrs(tmp_path, f"@attrs.define\nclass Row:\n    {declaration}")
+    assert result.row_type is None
+    assert result.diagnostic is not None
+    assert "has more than one default" in result.diagnostic.message
+
+
+@pytest.mark.parametrize(
+    ("declaration", "message"),
+    [
+        ("@Row.x.default", "untraceable attrs default"),
+        ("@x.a.default", "may only be referenced by its declaration"),
+        ("@missing.default", "untraceable attrs default"),
+        ("@missing.validator", "untraceable attrs default"),
+    ],
+)
+def test_attrs_rejects_hook_receivers_that_are_not_declared_fields(
+    tmp_path: Path, declaration: str, message: str
+) -> None:
+    result = _resolve_attrs(
+        tmp_path,
+        f"@attrs.define\nclass Row:\n    x: int = attrs.field()\n    {declaration}\n    def make(self): return 1",
+    )
+    assert result.row_type is None
+    assert result.diagnostic is not None
+    assert message in result.diagnostic.message
+
+
+def test_attrs_rejects_slots_assignment(tmp_path: Path) -> None:
+    result = _resolve_attrs(tmp_path, "@attrs.define(slots=False)\nclass Row:\n    __slots__ = ()\n    x: int")
+    assert result.row_type is None
+    assert result.diagnostic is not None
+    assert "`__slots__`" in result.diagnostic.message
+
+
+@pytest.mark.parametrize(
+    "make", [lambda n: "(" * n + "int" + ")" * n, lambda n: "list[" * n + "int" + "]" * n, lambda n: "-" * n + "1"]
+)
+def test_attrs_deep_quoted_annotation_is_a_diagnostic(tmp_path: Path, make: Callable[[int], str]) -> None:
+    result = _resolve_attrs(tmp_path, f"@attrs.define\nclass Row:\n    x: {make(20000)!r}")
+    assert result.row_type is None
+    assert result.diagnostic is not None
+
+
+@pytest.mark.parametrize(
+    "body",
+    ["y = x", "f = lambda a=x: a"],
+)
+def test_attrs_unannotated_reference_reports_the_field_message(tmp_path: Path, body: str) -> None:
+    result = _resolve_attrs(tmp_path, f"@attrs.define\nclass Row:\n    x: int = attrs.field()\n    {body}")
+    assert result.row_type is None
+    assert result.diagnostic is not None
+    assert "may only be referenced by its declaration" in result.diagnostic.message
+
+
+@pytest.mark.parametrize(
+    "annotation",
+    [
+        "Literal['date']",
+        "Annotated[int, 'date']",
+        "Annotated[int, 'date', date]",
+        "'_Row__date'",
+        "Annotated['int', 'date']",
+    ],
+)
+def test_attrs_annotation_strings_that_are_not_types_are_ignored(tmp_path: Path, annotation: str) -> None:
+    result = _resolve_attrs(
+        tmp_path,
+        "from typing import Annotated, Literal\nfrom datetime import date\n"
+        f"@attrs.define\nclass Row:\n    date: int = attrs.field()\n    other: {annotation}",
+    )
+    assert "named in an annotation" not in (result.diagnostic.message if result.diagnostic else "")
+
+
+def test_attrs_quoted_private_name_is_not_mangled(tmp_path: Path) -> None:
+    accepted = _resolve_attrs(tmp_path, "@attrs.define\nclass Row:\n    __x: int = attrs.field()\n    other: '__x'")
+    assert "named in an annotation" not in (accepted.diagnostic.message if accepted.diagnostic else "")
+    rejected = _resolve_attrs(tmp_path, "@attrs.define\nclass Row:\n    __x: int = attrs.field()\n    other: '_Row__x'")
+    assert rejected.diagnostic is not None
+    assert "named in an annotation" in rejected.diagnostic.message
+
+
+@pytest.mark.parametrize(
+    "declaration",
+    [
+        "x: int\n    @x.default\n    def make(self): return 42",
+        "x: int = 1\n    @x.default\n    def make(self): return 42",
+        "x: int\n    @x.validator\n    def check(self, attribute, value): pass",
+    ],
+)
+def test_attrs_rejects_hook_on_a_field_without_a_direct_field_call(tmp_path: Path, declaration: str) -> None:
+    result = _resolve_attrs(tmp_path, f"x = attrs.field()\n@attrs.define\nclass Row:\n    {declaration}")
+    assert result.row_type is None
+    assert result.diagnostic is not None
+    assert "needs a direct `attrs.field(...)`" in result.diagnostic.message
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "x: str = attrs.field(converter=convert)",
+        "x: str = attrs.field(validator=convert)",
+        "x: str = attrs.field(factory=convert)",
+        "x: str = attrs.field(default=attrs.Factory(convert))",
+        "x: str = convert",
+    ],
+)
+def test_attrs_rejects_class_local_names_shadowing_module_names(tmp_path: Path, field: str) -> None:
+    result = _resolve_attrs(
+        tmp_path,
+        "def convert(v: int | None) -> str: return str(v)\n"
+        f"@attrs.define\nclass Row:\n    @staticmethod\n    def convert(v: str) -> str: return v\n    {field}",
+    )
+    assert result.row_type is None
+    assert result.diagnostic is not None
+    assert "class-local name `convert`" in result.diagnostic.message

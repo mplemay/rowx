@@ -1439,7 +1439,7 @@ def test_attrs_decorator_expression_default_omission_and_empty_results(schema: s
     assert run_on(schema, "connection", query[Row](t"SELECT 7::int4 AS id WHERE false").all) == []
 
 
-def test_attrs_walrus_default_omission_and_empty_results(schema: str) -> None:
+def test_attrs_runtime_default_set_through_comprehension_walrus_alias(schema: str) -> None:
     spec = attrs.field()
     unused = [(alias := spec) for _ in (1,)]
     assert unused
@@ -1467,7 +1467,7 @@ def test_attrs_local_loop_alias_default_omission_and_empty_results(schema: str) 
     assert run_on(schema, "connection", query[Row](t"SELECT 7::int4 AS id WHERE false").all) == []
 
 
-def test_attrs_fresh_class_loop_field_keeps_shared_field_required(schema: str) -> None:
+def test_attrs_runtime_class_loop_rebinding_leaves_shared_field_required(schema: str) -> None:
     spec = attrs.field()
 
     class Helper:
@@ -1500,7 +1500,7 @@ def test_attrs_private_loop_copy_default_omission_and_empty_results(schema: str)
     assert run_on(schema, "connection", query[Row](t"SELECT 7::int4 AS id WHERE false").all) == []
 
 
-def test_attrs_conditional_copy_and_local_walrus_omission_and_empty_results(schema: str) -> None:
+def test_attrs_runtime_default_set_through_conditional_copy_and_walrus_alias(schema: str) -> None:
     @attrs.define
     class Conditional:
         id: int
@@ -1525,7 +1525,7 @@ def test_attrs_conditional_copy_and_local_walrus_omission_and_empty_results(sche
     assert run_on(schema, "connection", query[Walrus](t"SELECT 7::int4 AS id WHERE false").all) == []
 
 
-def test_attrs_nested_walrus_and_simultaneous_assignment_omission(schema: str) -> None:
+def test_attrs_runtime_default_set_through_nested_walrus_and_tuple_assignment(schema: str) -> None:
     spec = attrs.field()
     alias = spec
     alias, copy = attrs.field(), alias

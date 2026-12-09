@@ -677,88 +677,84 @@ def test_parameter_comparison_coverage_for_array_leaves() -> None:
 
 
 @pytest.mark.parametrize(
-    "declaration",
+    ("declaration", "message"),
     [
         (
-            "spec = attrs.field()\n(alias := spec)\nalias, copy = attrs.field(), alias\n"
-            "copy.default(lambda self: 42)\n@attrs.define\nclass Row:\n    id: int\n    value: int = spec\n"
+            "spec = attrs.field()\n(alias := spec)\nalias, copy = attrs.field(), alias\ncopy.default(lambda self: 42)\n@attrs.define\nclass Row:\n    id: int\n    value: int = spec\n",
+            "uses a shared attrs field",
         ),
         (
-            "@attrs.define\nclass Row:\n    id: int\n    value: int = attrs.field()\n"
-            "    (alias := (other := value))\n    alias.default(lambda self: 42)\n    del alias, other\n"
+            "@attrs.define\nclass Row:\n    id: int\n    value: int = attrs.field()\n    (alias := (other := value))\n    alias.default(lambda self: 42)\n    del alias, other\n",
+            "may only be referenced by its declaration",
         ),
         (
-            "@attrs.define\nclass Row:\n    id: int\n    value: int = attrs.field()\n"
-            "    for alias in tuple([value]):\n        copy = alias\n        copy.default(lambda self: 42)\n"
-            "    del alias, copy\n"
+            "@attrs.define\nclass Row:\n    id: int\n    value: int = attrs.field()\n    for alias in tuple([value]):\n        copy = alias\n        copy.default(lambda self: 42)\n    del alias, copy\n",
+            "may only be referenced by its declaration",
         ),
         (
-            "from contextlib import nullcontext\n@attrs.define\nclass Row:\n    id: int\n"
-            "    value: int = attrs.field()\n    with nullcontext(value) as alias:\n"
-            "        alias.default(lambda self: 42)\n    del alias\n"
+            "from contextlib import nullcontext\n@attrs.define\nclass Row:\n    id: int\n    value: int = attrs.field()\n    with nullcontext(value) as alias:\n        alias.default(lambda self: 42)\n    del alias\n",
+            "may only be referenced by its declaration",
         ),
         (
-            "@attrs.define\nclass Row:\n    id: int\n    value: int = attrs.field()\n"
-            "    match value:\n        case alias:\n            alias.default(lambda self: 42)\n    del alias\n"
+            "@attrs.define\nclass Row:\n    id: int\n    value: int = attrs.field()\n    match value:\n        case alias:\n            alias.default(lambda self: 42)\n    del alias\n",
+            "may only be referenced by its declaration",
         ),
         (
-            "@attrs.define\nclass Row:\n    id: int\n    value: int = attrs.field()\n"
-            "    (alias := value)\n    for unused in ():\n        alias = attrs.field()\n"
-            "    else:\n        alias.default(lambda self: 42)\n    del alias\n"
+            "@attrs.define\nclass Row:\n    id: int\n    value: int = attrs.field()\n    (alias := value)\n    for unused in ():\n        alias = attrs.field()\n    else:\n        alias.default(lambda self: 42)\n    del alias\n",
+            "may only be referenced by its declaration",
         ),
         (
-            "spec = attrs.field()\nclass Helper:\n    spec = attrs.field()\n"
-            "    unused = [spec.default(lambda self: 42) for _ in (1,)]\n"
-            "@attrs.define\nclass Row:\n    id: int\n    value: int = spec\n"
+            "spec = attrs.field()\nclass Helper:\n    spec = attrs.field()\n    unused = [spec.default(lambda self: 42) for _ in (1,)]\n@attrs.define\nclass Row:\n    id: int\n    value: int = spec\n",
+            "uses a shared attrs field",
         ),
         (
-            "@attrs.define\nclass Row:\n    id: int\n    value: int = attrs.field()\n"
-            "    for alias in (value,):\n        if True:\n            copy = alias\n"
-            "            copy.default(lambda self: 42)\n    del alias, copy\n"
+            "@attrs.define\nclass Row:\n    id: int\n    value: int = attrs.field()\n    for alias in (value,):\n        if True:\n            copy = alias\n            copy.default(lambda self: 42)\n    del alias, copy\n",
+            "may only be referenced by its declaration",
         ),
         (
-            "@attrs.define\nclass Row:\n    id: int\n    value: int = attrs.field()\n"
-            "    (alias := value)\n    alias.default(lambda self: 42)\n    del alias\n"
+            "@attrs.define\nclass Row:\n    id: int\n    value: int = attrs.field()\n    (alias := value)\n    alias.default(lambda self: 42)\n    del alias\n",
+            "may only be referenced by its declaration",
         ),
         (
-            "@attrs.define\nclass Row:\n    id: int\n    value: int = attrs.field()\n"
-            "    for alias in (value,):\n        alias.default(lambda self: 42)\n"
+            "@attrs.define\nclass Row:\n    id: int\n    value: int = attrs.field()\n    for alias in (value,):\n        alias.default(lambda self: 42)\n",
+            "may only be referenced by its declaration",
         ),
         (
-            "spec = attrs.field()\nunused = [(alias := spec) for _ in (1,)]\nalias.default(lambda self: 42)\n"
-            "@attrs.define\nclass Row:\n    id: int\n    value: int = spec\n"
+            "spec = attrs.field()\nunused = [(alias := spec) for _ in (1,)]\nalias.default(lambda self: 42)\n@attrs.define\nclass Row:\n    id: int\n    value: int = spec\n",
+            "uses a shared attrs field",
         ),
         (
-            "@attrs.define\nclass Row:\n    id: int\n    value: int = attrs.field()\n"
-            "    @value.default\n    class Maker:\n        def __init__(self, row): pass\n"
+            "@attrs.define\nclass Row:\n    id: int\n    value: int = attrs.field()\n    @value.default\n    class Maker:\n        def __init__(self, row): pass\n",
+            "may only be referenced by its declaration",
         ),
         (
-            "@attrs.define\nclass Row:\n    id: int\n    value: int = attrs.field()\n"
-            "    @value.default(lambda self: 42)\n    def method(): pass\n"
+            "@attrs.define\nclass Row:\n    id: int\n    value: int = attrs.field()\n    @value.default(lambda self: 42)\n    def method(): pass\n",
+            "may only be referenced by its declaration",
         ),
         (
-            "spec = attrs.field()\nfor alias, in ((spec,),):\n    alias.default(lambda self: 42)\n"
-            "@attrs.define\nclass Row:\n    id: int\n    value: int = spec\n"
+            "spec = attrs.field()\nfor alias, in ((spec,),):\n    alias.default(lambda self: 42)\n@attrs.define\nclass Row:\n    id: int\n    value: int = spec\n",
+            "uses a shared attrs field",
         ),
         (
-            "@attrs.define\nclass Row:\n    id: int\n    value: int = attrs.field()\n"
-            "    if True:\n        @value.default\n        def make(self): return 42\n"
-        ),
-        "@attrs.define\nclass Row:\n    id: int\n    value: int = attrs.field()\n    value.default(lambda self: 42)\n",
-        (
-            "spec = attrs.field()\ngate = spec\nalias, other = (gate, (gate := attrs.field()))\n"
-            "alias.default(lambda self: 42)\n@attrs.define\nclass Row:\n    id: int\n    value: int = spec\n"
+            "@attrs.define\nclass Row:\n    id: int\n    value: int = attrs.field()\n    if True:\n        @value.default\n        def make(self): return 42\n",
+            "may only be referenced by its declaration",
         ),
         (
-            "spec = attrs.field()\nalias = attrs.field()\ntry:\n    for field_alias in (spec,):\n"
-            "        alias = field_alias\n        int('bad')\n        alias = attrs.field()\n"
-            "except ValueError:\n    alias.default(lambda self: 42)\n"
-            "@attrs.define\nclass Row:\n    id: int\n    value: int = spec\n"
+            "@attrs.define\nclass Row:\n    id: int\n    value: int = attrs.field()\n    value.default(lambda self: 42)\n",
+            "may only be referenced by its declaration",
+        ),
+        (
+            "spec = attrs.field()\ngate = spec\nalias, other = (gate, (gate := attrs.field()))\nalias.default(lambda self: 42)\n@attrs.define\nclass Row:\n    id: int\n    value: int = spec\n",
+            "uses a shared attrs field",
+        ),
+        (
+            "spec = attrs.field()\nalias = attrs.field()\ntry:\n    for field_alias in (spec,):\n        alias = field_alias\n        int('bad')\n        alias = attrs.field()\nexcept ValueError:\n    alias.default(lambda self: 42)\n@attrs.define\nclass Row:\n    id: int\n    value: int = spec\n",
+            "uses a shared attrs field",
         ),
     ],
 )
-def test_attrs_flow_default_rejected_before_empty_result_comparison(
-    schema: str, tmp_path: FilePath, declaration: str
+def test_attrs_shared_or_aliased_default_rejected_before_empty_result_comparison(
+    schema: str, tmp_path: FilePath, declaration: str, message: str
 ) -> None:
     path = tmp_path / "case.py"
     path.write_text(
@@ -769,6 +765,7 @@ def test_attrs_flow_default_rejected_before_empty_result_comparison(
     assert result.row_type is None
     assert result.diagnostic is not None
     assert result.diagnostic.rule == "invalid-row-type"
+    assert message in result.diagnostic.message
     sql = "SELECT 7::int4 AS id WHERE false"
     outcomes = asyncio.run(describe_all([schema], [sql], TIMEOUT_MS, backend=PG_RULES))
     assert len(describe_columns(outcomes, sql)) == 1
