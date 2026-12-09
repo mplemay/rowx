@@ -2,6 +2,7 @@ import ast
 import builtins
 from dataclasses import dataclass, field, replace
 from io import BytesIO
+from keyword import iskeyword
 from pathlib import Path
 from sys import stdlib_module_names
 from tokenize import detect_encoding
@@ -9,16 +10,25 @@ from typing import TYPE_CHECKING, Final, Literal
 
 from rowx._backend import backend_for
 from rowx.check.model import Diagnostic, QueryCall, Rule, Span
-from rowx.check.walk import literal_prefix
+from rowx.check.walk import literal_prefix, parse_expression
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Callable, Iterable
 
     from rowx_core.backend import CheckerBackend
 
     from rowx.check.config import Config
 
 MAX_HOPS: Final[int] = 16
+ENUM_BASES: Final[frozenset[str]] = frozenset({
+    "enum.Enum",
+    "enum.IntEnum",
+    "enum.StrEnum",
+    "enum.Flag",
+    "enum.IntFlag",
+})
+REFLECTIVE_NAMES: Final[frozenset[str]] = frozenset({"locals", "vars", "exec", "eval"})
+REFLECTIVE_ATTRIBUTES: Final[frozenset[str]] = frozenset({"_getframe", "currentframe", "f_locals", *REFLECTIVE_NAMES})
 INIT_FILE: Final[str] = "__init__.py"
 TYPING_MODULES: Final[frozenset[str]] = frozenset({"typing", "typing_extensions"})
 BUILTIN_NAMES: Final[frozenset[str]] = frozenset(dir(builtins))
@@ -58,6 +68,8 @@ KNOWN_ROOTS: Final[frozenset[str]] = stdlib_module_names | {
     "rowx",
     "rowx_core",
     "pydantic",
+    "attrs",
+    "attr",
 }
 FIELD_QUALIFIERS: Final[frozenset[str]] = frozenset({"typing.Required", "typing.NotRequired", "typing.ReadOnly"})
 TYPED_DICT_KEYWORDS: Final[frozenset[str]] = frozenset({"total", "closed", "extra_items"})
@@ -117,7 +129,7 @@ type RowKind = Literal["none", "scalar", "tuple", "named"]
 type BindingKind = Literal["import", "from", "alias", "class", "call", "invalid", "other"]
 type RowForm = Literal["positional", "keyword", "dict", "validator"]
 type Matching = Literal["by_name", "positional"]
-type Form = Literal["dataclass", "namedtuple", "typeddict", "model", "pydantic_dataclass"]
+type Form = Literal["dataclass", "namedtuple", "typeddict", "model", "pydantic_dataclass", "attrs"]
 
 FORMS: Final[dict[Form, tuple[RowForm, Matching]]] = {
     "dataclass": ("keyword", "by_name"),
@@ -125,6 +137,7 @@ FORMS: Final[dict[Form, tuple[RowForm, Matching]]] = {
     "typeddict": ("dict", "by_name"),
     "model": ("validator", "by_name"),
     "pydantic_dataclass": ("validator", "by_name"),
+    "attrs": ("validator", "by_name"),
 }
 DIRECT_FORMS: Final[dict[str, Form]] = {"NamedTuple": "namedtuple", "TypedDict": "typeddict", "BaseModel": "model"}
 FUNCTIONAL_ARGS: Final[int] = 2
@@ -372,6 +385,9 @@ class _Source:
     default: bool = False
     total: bool = True
     pydantic: _PydField | None = None
+    attrs_alias: str | None = None
+    converter: ast.expr | None = None
+    converter_module: _Module | None = None
     # the class that declares the field, whose type parameters its annotation names
     owner: _Class | None = None
 
@@ -560,7 +576,7 @@ def _collect_definition(module: _Module, stmt: ast.stmt, *, tc: bool) -> None:
         case ast.ClassDef():
             module.bind(stmt.name, _Binding("class", name=stmt.name, node=stmt, site=site, tc=tc))
         case ast.FunctionDef() | ast.AsyncFunctionDef():
-            module.bind(stmt.name, _Binding("invalid", name=stmt.name, site=site, tc=tc))
+            module.bind(stmt.name, _Binding("invalid", name=stmt.name, node=stmt, site=site, tc=tc))
         case ast.Assign() | ast.AnnAssign() | ast.AugAssign():
             targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
             for target in targets:
@@ -793,6 +809,182 @@ def _plain_statements(body: list[ast.stmt]) -> Iterable[ast.stmt]:
             yield stmt
 
 
+@dataclass(slots=True, frozen=True, kw_only=True)
+class _AnnotationScope:
+    node: ast.ClassDef
+    klass: _Class
+    declared: dict[str, ast.stmt]
+    local: set[str]
+    future: bool
+    qualname: Callable[[ast.expr], str | None]
+
+
+def _reject_annotation_name(item: ast.Name, scope: _AnnotationScope, *, quoted: bool) -> None:
+    node, klass, declared, local = scope.node, scope.klass, scope.declared, scope.local
+    if not quoted and item.id.startswith("__") and not item.id.endswith("__"):
+        # the compiler turns an unquoted private name into `_Class__name`, even where only a global was meant
+        msg = f"the annotation of a field of `{klass.name}` uses the private name `{item.id}`"
+        raise _invalid(msg)
+    # a string is looked up as written, so it never meets a private name's mangled form
+    key = item.id if quoted else _mangle(node.name, item.id)
+    # a name bound in the class body is what attrs evaluates the annotation against, not the module's
+    if key in local:
+        msg = f"the annotation of a field of `{klass.name}` names `{item.id}`, which the class body binds"
+        raise _invalid(msg)
+    if key in declared and (quoted or getattr(declared[key], "value", None) is not None):
+        msg = f"attrs field `{item.id}` of `{klass.name}` is named in an annotation, which attrs resolves to the field"
+        raise _invalid(msg)
+
+
+def _reject_annotation_uses(annotation: ast.expr, scope: _AnnotationScope) -> None:
+    qualname = scope.qualname
+    # Annotations are evaluated lazily against the class namespace. A field with a value is in that namespace,
+    # so an unquoted annotation naming it gets the attrs object; a quoted one never resolves to the type.
+    pending: list[tuple[ast.AST, bool]] = [(annotation, scope.future)]
+    while pending:
+        item, quoted = pending.pop()
+        if isinstance(item, ast.Constant) and isinstance(item.value, str):
+            if (parsed := parse_expression(item.value)) is None:
+                msg = f"the annotation {item.value!r} can't be parsed"
+                raise _invalid(msg)
+            pending.append((parsed, True))
+            continue
+        if isinstance(item, ast.Subscript):
+            head = qualname(item.value)
+            if head == "typing.Literal":
+                continue
+            if head == "typing.Annotated":
+                # only the first argument of `Annotated` is a type
+                args = item.slice.elts if isinstance(item.slice, ast.Tuple) else [item.slice]
+                pending.extend([(item.value, quoted), *([(args[0], quoted)] if args else [])])
+                continue
+        if isinstance(item, ast.Name):
+            _reject_annotation_name(item, scope, quoted=quoted)
+        pending.extend((child, quoted) for child in ast.iter_child_nodes(item))
+
+
+def _annotated_metadata(annotation: ast.expr, qualname: Callable[[ast.expr], str | None]) -> list[ast.expr]:
+    # the expressions after the first argument of every `Annotated[...]`, in quoted annotations too
+    found: list[ast.expr] = []
+    pending: list[ast.AST] = [annotation]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, ast.Constant):
+            if isinstance(item.value, str) and (parsed := parse_expression(item.value)) is not None:
+                pending.append(parsed)
+            continue
+        if isinstance(item, ast.Subscript) and qualname(item.value) == "typing.Literal":
+            continue
+        if isinstance(item, ast.Subscript) and qualname(item.value) == "typing.Annotated":
+            args = item.slice.elts if isinstance(item.slice, ast.Tuple) else [item.slice]
+            found.extend(args[1:])
+            pending.extend(args[:1])
+            continue
+        pending.extend(ast.iter_child_nodes(item))
+    return found
+
+
+def _is_reflective(item: ast.AST) -> bool:
+    if isinstance(item, ast.Name):
+        return item.id in REFLECTIVE_NAMES and not isinstance(item.ctx, ast.Store)
+    return (
+        isinstance(item, ast.Attribute) and item.attr in REFLECTIVE_ATTRIBUTES and not isinstance(item.ctx, ast.Store)
+    )
+
+
+def _reject_rebinding(
+    item: ast.AST, node: ast.ClassDef, klass: _Class, declared: dict[str, ast.stmt], declaring: set[int]
+) -> None:
+    for name in _class_scope_bindings(item):
+        if name == "__slots__":
+            msg = f"`{klass.name}` assigns `__slots__` in an attrs class body"
+            raise _invalid(msg)
+        if id(item) not in declaring and _mangle(node.name, name) in declared:
+            msg = f"attrs field `{name}` of `{klass.name}` is rebound or shadowed in the class body"
+            raise _invalid(msg)
+
+
+def _class_scope_names_of(stmt: ast.stmt) -> set[str]:
+    names: set[str] = set()
+    pending: list[ast.AST] = [stmt]
+    while pending:
+        item = pending.pop()
+        names.update(_class_scope_bindings(item))
+        pending.extend(_class_scope_children(item))
+    return names
+
+
+def _reject_uses(
+    item: ast.AST, node: ast.ClassDef, klass: _Class, declared: dict[str, ast.stmt], allowed: set[int]
+) -> None:
+    if _is_reflective(item):
+        msg = f"`{klass.name}` reflects on its class namespace, which can't be checked"
+        raise _invalid(msg)
+    if (
+        isinstance(item, ast.Name)
+        and isinstance(item.ctx, ast.Load)
+        and _mangle(node.name, item.id) in declared
+        and id(item) not in allowed
+    ):
+        msg = (
+            f"attrs field `{item.id}` of `{klass.name}` may only be referenced by its declaration "
+            f"or by `@{item.id}.default` / `@{item.id}.validator`"
+        )
+        raise _invalid(msg)
+
+
+def _class_scope_names(node: ast.ClassDef) -> set[str]:
+    names: set[str] = set()
+    pending: list[ast.AST] = list(node.body)
+    while pending:
+        item = pending.pop()
+        names.update(_class_scope_bindings(item))
+        pending.extend(_class_scope_children(item))
+    return names
+
+
+def _future_annotations(module: _Module) -> bool:
+    return module.tree is not None and any(
+        isinstance(stmt, ast.ImportFrom)
+        and stmt.module == "__future__"
+        and any(alias.name == "annotations" for alias in stmt.names)
+        for stmt in module.tree.body
+    )
+
+
+def _class_scope_bindings(item: ast.AST) -> list[str]:
+    names: list[str | None] = []
+    match item:
+        case ast.FunctionDef() | ast.AsyncFunctionDef() | ast.ClassDef():
+            names = [item.name]
+        case ast.Global() | ast.Nonlocal():
+            names = list(item.names)
+        case ast.ExceptHandler() | ast.MatchAs() | ast.MatchStar():
+            names = [item.name]
+        case ast.MatchMapping():
+            names = [item.rest]
+        case ast.alias():
+            names = [item.asname or item.name.split(".")[0]]
+        case ast.Name() if not isinstance(item.ctx, ast.Load):
+            names = [item.id]
+    return [name for name in names if name is not None]
+
+
+# the parts of a node that run in the class scope: function and lambda bodies and nested class bodies do not
+def _class_scope_children(item: ast.AST) -> list[ast.AST]:
+    match item:
+        case ast.FunctionDef() | ast.AsyncFunctionDef() | ast.Lambda():
+            decorators = [] if isinstance(item, ast.Lambda) else item.decorator_list
+            return [*decorators, *item.args.defaults, *(value for value in item.args.kw_defaults if value is not None)]
+        case ast.ClassDef():
+            return [*item.decorator_list, *item.bases, *item.keywords]
+        case ast.ListComp() | ast.SetComp() | ast.DictComp() | ast.GeneratorExp():
+            return [item.generators[0].iter]
+        case ast.If() if _is_type_checking(item.test):
+            return [*item.orelse]
+    return list(ast.iter_child_nodes(item))
+
+
 def _nested_statements(node: ast.AST) -> Iterable[ast.stmt]:
     if isinstance(node, ast.If) and _is_type_checking(node.test):
         for stmt in _plain_statements(node.orelse):
@@ -840,6 +1032,7 @@ class _Resolver:
         # set while an alias body is evaluated: a string there stays unsupported, but a `TYPE_CHECKING` name is still
         # rejected, because a `TypeAliasType` evaluates its value when the field is read
         self._in_alias = False
+        self._attrs_annotation = False
         # the type parameters in scope while a generic's body is evaluated, each bound to its argument
         self._env: dict[str, _Arg] = {}
         self._infos: dict[ClassKey, _Info] = {}
@@ -1071,11 +1264,10 @@ class _Resolver:
 
     @staticmethod
     def _parse_quoted(text: str) -> ast.expr:
-        try:
-            return ast.parse(text.strip(), mode="eval").body
-        except SyntaxError:
+        if (parsed := parse_expression(text)) is None:
             msg = f"the annotation {text!r} can't be parsed"
-            raise _invalid(msg) from None
+            raise _invalid(msg)
+        return parsed
 
     def _eval_value(self, value: _Value) -> _Node:
         match value:
@@ -1087,7 +1279,8 @@ class _Resolver:
                 if (leaf := LEAVES.get(normalized)) is not None:
                     return _Node((Elem(leaf, nullable=False),), none=False)
                 if normalized in NEUTRAL:
-                    return _Node((Elem("any", nullable=False),), none=False)
+                    leaf = normalized if self._attrs_annotation else "any"
+                    return _Node((Elem(leaf, nullable=False),), none=False)
                 if (selected := self._selected()) is not None and (
                     leaf := selected.value_leaves.get(normalized)
                 ) is not None:
@@ -1414,6 +1607,48 @@ class _Resolver:
         msg = f"{what} isn't a literal"
         raise _unresolved(msg)
 
+    @staticmethod
+    def _attrs_bool(keyword: ast.keyword, what: str) -> bool:
+        if isinstance(keyword.value, ast.Constant) and isinstance(keyword.value.value, bool):
+            return keyword.value.value
+        msg = f"{what} isn't a literal boolean"
+        raise _invalid(msg)
+
+    @staticmethod
+    def _attrs_decorator_option(keyword: ast.keyword, klass: _Class) -> None:
+        if keyword.arg == "collect_by_mro" and (
+            not isinstance(keyword.value, ast.Constant) or keyword.value.value is not True
+        ):
+            msg = f"the `collect_by_mro` option of `{klass.name}` is unsupported"
+            raise _invalid(msg)
+        if keyword.arg in {"these", "field_transformer", "auto_attribs"}:
+            if not isinstance(keyword.value, ast.Constant) or keyword.value.value is not None:
+                msg = f"the `{keyword.arg}` option of `{klass.name}` is unsupported"
+                raise _invalid(msg)
+        elif keyword.arg not in {
+            "init",
+            "kw_only",
+            "slots",
+            "frozen",
+            "repr",
+            "eq",
+            "order",
+            "hash",
+            "weakref_slot",
+            "auto_exc",
+            "getstate_setstate",
+            "on_setattr",
+            "collect_by_mro",
+            "match_args",
+            "unsafe_hash",
+            "force_kw_only",
+        }:
+            msg = f"the `{keyword.arg}` option of `{klass.name}` is unsupported"
+            raise _invalid(msg)
+        elif keyword.arg != "on_setattr" and not isinstance(keyword.value, ast.Constant):
+            msg = f"the `{keyword.arg}` option of `{klass.name}` is dynamic"
+            raise _invalid(msg)
+
     # None for a decorator that is ignored (`final`), else the form a dataclass decorator makes and its `init`
     def _decorator(self, decorator: ast.expr, klass: _Class) -> _Decor | None:
         call = decorator if isinstance(decorator, ast.Call) else None
@@ -1428,23 +1663,33 @@ class _Resolver:
         if name == "typing.final":
             return None
         kind: Form = "pydantic_dataclass" if name in PYDANTIC_DATACLASSES else "dataclass"
-        if name != "dataclasses.dataclass" and kind != "pydantic_dataclass":
+        if name in {"attrs.define", "attrs.frozen", "attr.define", "attr.frozen"}:
+            kind = "attrs"
+        if name != "dataclasses.dataclass" and kind not in {"pydantic_dataclass", "attrs"}:
             msg = f"the decorator `{ast.unparse(func)}` on `{klass.name}` is unknown, so its effect on the constructor is not checked"
             raise _invalid(msg, help_=DECORATOR_HELP)
+        if kind == "attrs" and call is not None and call.args:
+            msg = f"the attrs decorator on `{klass.name}` has unsupported positional arguments"
+            raise _invalid(msg)
+        init, config = self._decorator_options(call, klass, kind)
+        # pydantic's decorator only takes `init=False`, which keeps its own validating `__init__`
+        return _Decor(kind=kind, init=True if kind == "pydantic_dataclass" else init, config=config)
+
+    def _decorator_options(self, call: ast.Call | None, klass: _Class, kind: Form) -> tuple[bool, ast.expr | None]:
         init, config = True, None
         for keyword in call.keywords if call is not None else ():
             if keyword.arg is None:
                 msg = f"the dataclass decorator on `{klass.name}` takes `**` arguments"
-                raise _unresolved(msg)
+                raise _invalid(msg) if kind == "attrs" else _unresolved(msg)
             if keyword.arg == "config":
                 config = keyword.value
+            if kind == "attrs":
+                self._attrs_decorator_option(keyword, klass)
             if keyword.arg in {"init", "kw_only"}:
-                literal = self._literal_bool(
-                    keyword, f"the `{keyword.arg}` of the dataclass decorator on `{klass.name}`"
-                )
+                literal_bool = self._attrs_bool if kind == "attrs" else self._literal_bool
+                literal = literal_bool(keyword, f"the `{keyword.arg}` of the dataclass decorator on `{klass.name}`")
                 init = literal if keyword.arg == "init" else init
-        # pydantic's decorator only takes `init=False`, which keeps its own validating `__init__`
-        return _Decor(kind=kind, init=True if kind == "pydantic_dataclass" else init, config=config)
+        return init, config
 
     # the form of the dataclass decorator on the class, if there is one
     def _decorators(self, node: ast.ClassDef, klass: _Class) -> _Decor | None:
@@ -1514,10 +1759,14 @@ class _Resolver:
             self._check_keywords(node, known=TYPED_DICT_KEYWORDS if form == "typeddict" else frozenset())
         decorated = decor is not None
         info = _Info(form=form, decorated=decorated, init=decor.init if decor is not None else True)
+        if form == "attrs":
+            self._attrs_check_bases(klass, infos)
         raw = self._raw_attrs(node, klass)
         match form:
             case "dataclass" | "pydantic_dataclass":
                 self._dataclass_fields(info, node, klass, raw)
+            case "attrs":
+                self._attrs_fields(info, node, klass)
             case "model":
                 self._model_fields(info, node, klass, infos)
             case "namedtuple":
@@ -1814,10 +2063,9 @@ class _Resolver:
         expr = annotation
         for _ in range(MAX_HOPS + 1):
             if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
-                try:
-                    expr = ast.parse(expr.value.strip(), mode="eval").body
-                except SyntaxError:
+                if (parsed := parse_expression(expr.value)) is None:
                     return None
+                expr = parsed
             if isinstance(expr, ast.Subscript):
                 slice_ = expr.slice
                 head, head_module = self._unalias(expr.value, module)
@@ -1878,6 +2126,421 @@ class _Resolver:
                         else self._dataclass_field(stmt, key, klass, inherited)
                     )
 
+    def _attrs_undecorated_fields(self, info: _Info, node: ast.ClassDef, klass: _Class, rest: list[_Info]) -> None:
+        if (first := next((base for base in rest if base.decorated), None)) is None:
+            return
+        # attrs compares a re-annotation of an inherited field with its own record at runtime
+        for _, key in self._annotated(node):
+            if key in first.fields:
+                msg = f"`{klass.name}` re-annotates the inherited attrs field `{key}` without `@attrs.define`"
+                raise _invalid(msg)
+        info.fields = dict(first.fields)
+        info.init = first.init
+
+    def _attrs_fields(self, info: _Info, node: ast.ClassDef, klass: _Class) -> None:
+        rest = [self._info(member, ()) for member in self._mro(klass)[1:]]
+        if any(
+            isinstance(stmt, ast.FunctionDef | ast.AsyncFunctionDef) and stmt.name == "__init__" for stmt in node.body
+        ):
+            msg = f"`{klass.name}` defines a custom constructor"
+            raise _invalid(msg)
+        if not info.decorated:
+            self._attrs_undecorated_fields(info, node, klass, rest)
+            return
+        annotated = self._annotated(node)
+        declared: dict[str, ast.stmt] = {}
+        for stmt, key in annotated:
+            if self._special(stmt.annotation, klass.module) != "ClassVar":
+                declared.setdefault(key, stmt)
+            elif any(key in base.fields for base in rest):
+                # attrs keeps the inherited field, whatever the subclass says
+                msg = f"`{klass.name}` redeclares the inherited attrs field `{key}` as a `ClassVar`"
+                raise _invalid(msg)
+        hooks = self._attrs_hook_decorators(node)
+        # the reference scan runs first so a reference reports its own message, not a collection error
+        self._attrs_reject_field_uses(node, klass, declared, hooks)
+        if unannotated := self._attrs_unannotated_fields(node, klass):
+            declared = {**unannotated, **declared}
+            self._attrs_reject_field_uses(node, klass, declared, hooks)
+        for base in reversed(rest):
+            for key, source in base.fields.items():
+                info.fields.pop(key, None)
+                info.fields[key] = source
+        for stmt, key in annotated:
+            info.fields.pop(key, None)
+            info.fields[key] = self._attrs_field(stmt, key, klass)
+        self._attrs_default_hooks(info, node, klass, declared, hooks)
+
+    def _attrs_field_call(self, expr: ast.expr, module: _Module, key: str) -> tuple[ast.Call, _Module] | None:
+        field = self._attrs_trace_field(expr, module)
+        if field is not None and not isinstance(expr, ast.Call):
+            msg = f"field `{key}` uses a shared attrs field; declare `attrs.field(...)` in the class body"
+            raise _invalid(msg)
+        return field
+
+    def _attrs_trace_field(self, expr: ast.expr, module: _Module) -> tuple[ast.Call, _Module] | None:
+        seen: set[tuple[Path, str]] = set()
+        value = expr
+        for _ in range(MAX_HOPS + 1):
+            if isinstance(value, ast.Call):
+                func, func_module = self._unalias(value.func, module)
+                if self._external_name(func, func_module) in {"attrs.field", "attr.field", "attr.ib", "attr.attrib"}:
+                    return value, module
+                break
+            next_value = self._attrs_field_binding(value, module, seen)
+            if next_value is None:
+                break
+            value, module = next_value
+        return None
+
+    def _attrs_field_binding(
+        self, value: ast.expr, module: _Module, seen: set[tuple[Path, str]]
+    ) -> tuple[ast.expr, _Module] | None:
+        if isinstance(value, ast.Attribute):
+            try:
+                target = self._ref(value.value, module)
+            except RejectError:
+                return None
+            if not isinstance(target, _ModuleRef):
+                return None
+            module, value = target.module, ast.Name(id=value.attr, ctx=ast.Load())
+        if not isinstance(value, ast.Name):
+            return None
+        key = (module.path, value.id)
+        bindings = module.bindings.get(value.id, [])
+        if key in seen or len(bindings) != 1 or bindings[0].tc:
+            return None
+        seen.add(key)
+        binding = bindings[0]
+        result: tuple[ast.expr, _Module] | None = None
+        if binding.kind == "from":
+            target = self._find(module, binding.level, binding.module)
+            if target is not None:
+                result = ast.Name(id=binding.name, ctx=ast.Load()), target
+        elif binding.kind == "call" and isinstance(binding.node, ast.Call):
+            result = binding.node, module
+        elif binding.kind == "alias" and binding.expr is not None and not binding.type_stmt:
+            result = binding.expr, module
+        return result
+
+    def _attrs_unannotated_fields(self, node: ast.ClassDef, klass: _Class) -> dict[str, ast.stmt]:
+        declared: dict[str, ast.stmt] = {}
+        for stmt in _plain_statements(node.body):
+            if not isinstance(stmt, ast.Assign):
+                continue
+            key = next((target.id for target in stmt.targets if isinstance(target, ast.Name)), "")
+            field = self._attrs_field_call(stmt.value, klass.module, key)
+            if field is None:
+                try:
+                    ast.literal_eval(stmt.value)
+                except ValueError, TypeError, SyntaxError:
+                    msg = f"`{klass.name}` has an untraceable attrs collection declaration"
+                    raise _invalid(msg) from None
+                continue
+            call, _ = field
+            init = next((option for option in call.keywords if option.arg == "init"), None)
+            if init is not None and not self._attrs_bool(init, "unannotated field init"):
+                self._attrs_check_fallback(node, klass)
+                for target in stmt.targets:
+                    if isinstance(target, ast.Name):
+                        declared.setdefault(_mangle(node.name, target.id), stmt)
+                continue
+            msg = f"`{klass.name}` has an unannotated attrs field"
+            raise _invalid(msg)
+        return declared
+
+    def _attrs_check_fallback(self, node: ast.ClassDef, klass: _Class) -> None:
+        # An unannotated field switches attrs to explicit-field collection, even when init=False.
+        for stmt, key in self._annotated(node):
+            if self._special(stmt.annotation, klass.module) == "ClassVar":
+                continue
+            if stmt.value is not None and self._attrs_field_call(stmt.value, klass.module, key) is not None:
+                continue
+            msg = f"`{klass.name}` has an attrs collection fallback with implicit fields"
+            raise _invalid(msg)
+
+    @staticmethod
+    def _attrs_check_bases(klass: _Class, bases: list[_Info]) -> None:
+        owners: dict[str, _Class | None] = {}
+        for base in bases:
+            for key, source in base.fields.items():
+                if source is None:
+                    continue
+                if key in owners and owners[key] is not source.owner:
+                    msg = f"`{klass.name}` inherits ambiguous attrs field `{key}`"
+                    raise _invalid(msg)
+                owners[key] = source.owner
+
+    def _attrs_field(self, stmt: ast.AnnAssign, key: str, klass: _Class) -> _Source | None:
+        if self._special(stmt.annotation, klass.module) == "ClassVar":
+            return None
+        source = self._source(stmt, key, klass)
+        source.attrs_alias = key.lstrip("_")
+        value = stmt.value
+        if value is not None:
+            self._attrs_reject_local_references(value, stmt, klass)
+        field = self._attrs_field_call(value, klass.module, key) if value is not None else None
+        if field is not None:
+            call, module = field
+            if call.args:
+                msg = f"field `{key}` has unsupported positional options"
+                raise _invalid(msg)
+            for option in call.keywords:
+                if not self._attrs_field_option(source, option, module):
+                    return None
+        elif value is not None:
+            source.default = self._attrs_default(value, klass.module)
+        return source
+
+    @staticmethod
+    def _attrs_reject_local_references(value: ast.expr, stmt: ast.stmt, klass: _Class) -> None:
+        # a name bound earlier in the class body is what attrs receives, not the module-level name it may shadow
+        if not isinstance(klass.node, ast.ClassDef):
+            return
+        bound: set[str] = set()
+        for member in klass.node.body:
+            if member is stmt:
+                break
+            bound.update(_mangle(klass.name, name) for name in _class_scope_names_of(member))
+        for name in ast.walk(value):
+            # the compiler turns a private name into `_Class__name` even where only a global of that name was meant
+            if (
+                isinstance(name, ast.Name)
+                and isinstance(name.ctx, ast.Load)
+                and name.id.startswith("__")
+                and not name.id.endswith("__")
+            ):
+                msg = f"`{klass.name}` uses the private name `{name.id}` in a field declaration"
+                raise _invalid(msg)
+            if isinstance(name, ast.Name) and isinstance(name.ctx, ast.Load) and _mangle(klass.name, name.id) in bound:
+                msg = f"`{klass.name}` refers to the class-local name `{name.id}` in a field declaration"
+                raise _invalid(msg)
+
+    def _attrs_field_option(self, source: _Source, option: ast.keyword, module: _Module) -> bool:
+        key = source.key
+        if option.arg is None:
+            msg = f"field `{key}` uses dynamic options"
+            raise _invalid(msg)
+        if option.arg == "init":
+            return self._attrs_bool(option, f"field `{key}` init")
+        if option.arg == "default":
+            source.default |= self._attrs_default(option.value, module)
+        elif option.arg == "factory":
+            source.default |= self._attrs_factory(option.value, module)
+        elif option.arg == "alias":
+            if isinstance(option.value, ast.Constant) and option.value.value is None:
+                return True
+            if not isinstance(option.value, ast.Constant) or not isinstance(option.value.value, str):
+                msg = f"field `{key}` has a dynamic alias"
+                raise _invalid(msg)
+            source.attrs_alias = option.value.value
+        elif option.arg == "converter":
+            if not isinstance(option.value, ast.Constant) or option.value.value is not None:
+                source.converter = option.value
+                source.converter_module = module
+        else:
+            self._attrs_field_other_option(option, key)
+        return True
+
+    def _attrs_factory(self, expr: ast.expr, module: _Module) -> bool:
+        if isinstance(expr, ast.Constant) and expr.value is None:
+            return False
+        if isinstance(expr, ast.Lambda):
+            return True
+        if self._attrs_converter_node(expr, module) is not None:
+            return True
+        try:
+            target = self._ref(expr, module)
+        except RejectError:
+            target = None
+        if isinstance(target, _Class) and self._attrs_factory_class(target, set()):
+            return True
+        if (
+            isinstance(target, _External)
+            and target.qualname.startswith("builtins.")
+            and callable(getattr(builtins, target.qualname.removeprefix("builtins."), None))
+        ):
+            return True
+        msg = "an attrs field has an indeterminate factory"
+        raise _invalid(msg)
+
+    def _attrs_factory_class(self, klass: _Class, seen: set[ClassKey]) -> bool:
+        key = _class_key(klass)
+        if key in seen or not isinstance(klass.node, ast.ClassDef):
+            return False
+        node = klass.node
+        if node.decorator_list or node.keywords:
+            return False
+        seen.add(key)
+        for base in node.bases:
+            try:
+                target = self._ref(base, klass.module)
+            except RejectError:
+                return False
+            if isinstance(target, _Class):
+                if not self._attrs_factory_class(target, seen):
+                    return False
+            elif not isinstance(target, _External) or target.qualname != "builtins.object":
+                return False
+        seen.remove(key)
+        return True
+
+    @staticmethod
+    def _attrs_field_other_option(option: ast.keyword, key: str) -> None:
+        if option.arg not in {"validator", "repr", "hash", "metadata", "kw_only", "eq", "order", "on_setattr"}:
+            msg = f"field `{key}` has an unsupported option `{option.arg}`"
+            raise _invalid(msg)
+        if option.arg in {"kw_only", "repr", "hash", "eq", "order"} and not isinstance(option.value, ast.Constant):
+            msg = f"field `{key}` has a dynamic `{option.arg}` option"
+            raise _invalid(msg)
+
+    @staticmethod
+    def _attrs_hook_decorators(node: ast.ClassDef) -> list[ast.Attribute]:
+        # `@x.default` and `@x.validator` on a method that is a direct statement of the class body
+        return [
+            decorator
+            for stmt in node.body
+            if isinstance(stmt, ast.FunctionDef)
+            for decorator in stmt.decorator_list
+            if isinstance(decorator, ast.Attribute) and decorator.attr in {"default", "validator"}
+        ]
+
+    def _attrs_reject_field_uses(
+        self, node: ast.ClassDef, klass: _Class, declared: dict[str, ast.stmt], hooks: list[ast.Attribute]
+    ) -> None:
+        allowed = {id(decorator.value) for decorator in hooks if isinstance(decorator.value, ast.Name)}
+        declaring = {id(stmt) for stmt in declared.values()}
+
+        def qualname(expr: ast.expr) -> str | None:
+            head, head_module = self._unalias(expr, klass.module)
+            return self._external_name(head, head_module)
+
+        scope = _AnnotationScope(
+            node=node,
+            klass=klass,
+            declared=declared,
+            local={_mangle(node.name, name) for name in _class_scope_names(node)} - set(declared),
+            future=_future_annotations(klass.module),
+            qualname=qualname,
+        )
+        pending: list[ast.AST] = list(node.body)
+        while pending:
+            item = pending.pop()
+            _reject_rebinding(item, node, klass, declared, declaring)
+            _reject_uses(item, node, klass, declared, allowed)
+            if isinstance(item, ast.AnnAssign):
+                _reject_annotation_uses(item.annotation, scope)
+                # `Annotated` metadata runs now or when the annotation is evaluated later, so all of it is scanned
+                for metadata in _annotated_metadata(item.annotation, scope.qualname):
+                    for part in ast.walk(metadata):
+                        _reject_uses(part, node, klass, declared, allowed)
+                children = [child for child in _class_scope_children(item) if child is not item.annotation]
+            else:
+                children = _class_scope_children(item)
+            if id(item) in declaring:
+                children = [c for c in children if not (isinstance(c, ast.Name) and isinstance(c.ctx, ast.Store))]
+            pending.extend(children)
+
+    def _attrs_default_hooks(
+        self, info: _Info, node: ast.ClassDef, klass: _Class, declared: dict[str, ast.stmt], hooks: list[ast.Attribute]
+    ) -> None:
+        seen: set[str] = set()
+        for decorator in hooks:
+            receiver = decorator.value
+            key = _mangle(node.name, receiver.id) if isinstance(receiver, ast.Name) else ""
+            if not isinstance(receiver, ast.Name) or key not in declared:
+                msg = f"`{klass.name}` has an untraceable attrs default"
+                raise _invalid(msg)
+            # a hook on any other declaration would register on an object defined outside the class body
+            value = getattr(declared[key], "value", None)
+            if not isinstance(value, ast.Call) or self._attrs_trace_field(value, klass.module) is None:
+                msg = f"attrs field `{receiver.id}` of `{klass.name}` needs a direct `attrs.field(...)` to take a hook"
+                raise _invalid(msg)
+            if decorator.attr != "default":
+                continue
+            source = info.fields.get(key)
+            if key in seen or (source is not None and source.default):
+                msg = f"attrs field `{receiver.id}` of `{klass.name}` has more than one default"
+                raise _invalid(msg)
+            seen.add(key)
+            # an `init=False` field has no entry, and its default is never consulted
+            if source is not None:
+                info.fields[key] = replace(source, default=True)
+
+    def _attrs_default(self, expr: ast.expr, module: _Module) -> bool:
+        if self._external_name(expr, module) in {"attrs.NOTHING", "attr.NOTHING"}:
+            return False
+        if isinstance(expr, ast.Call) and self._external_name(expr.func, module) in {"attrs.Factory", "attr.Factory"}:
+            if len(expr.args) != 1 or any(
+                item.arg != "takes_self"
+                or not isinstance(item.value, ast.Constant)
+                or not isinstance(item.value.value, bool)
+                for item in expr.keywords
+            ):
+                msg = "an attrs Factory has dynamic or unsupported options"
+                raise _invalid(msg)
+            return True
+        try:
+            ast.literal_eval(expr)
+        except ValueError, TypeError, SyntaxError:
+            # `_attrs_default` only needs to tell `NOTHING` and `Factory` apart from a real default, so a module
+            # constant is followed to its value and an enum member is a default whatever its value is
+            if isinstance(expr, ast.Name | ast.Attribute):
+                target, target_module = self._unalias(expr, module)
+                if target is not expr:
+                    return self._attrs_default(target, target_module)
+                if self._attrs_enum_member(expr, module):
+                    return True
+            msg = "an attrs field has a dynamic default"
+            raise _invalid(msg) from None
+        return True
+
+    def _attrs_enum_member(self, expr: ast.expr, module: _Module) -> bool:
+        if not isinstance(expr, ast.Attribute):
+            return False
+        try:
+            target = self._ref(expr.value, module)
+        except RejectError:
+            return False
+        if not (
+            isinstance(target, _Class) and isinstance(target.node, ast.ClassDef) and self._is_enum_class(target, 0)
+        ):
+            return False
+        return self._is_plain_member(target, target.node, expr.attr)
+
+    def _is_plain_member(self, klass: _Class, node: ast.ClassDef, name: str) -> bool:
+        # only a plain `NAME = literal` or `NAME = auto()` makes a member; `nonmember(...)`, `member(...)`, methods,
+        # `_ignore_` and underscore names do not
+        if name.startswith("_") or any("_ignore_" in _class_scope_names_of(item) for item in node.body):
+            return False
+        bindings = [item for item in node.body if name in _class_scope_names_of(item)]
+        if len(bindings) != 1 or not isinstance(bindings[0], ast.Assign):
+            return False
+        value = bindings[0].value
+        if isinstance(value, ast.Call):
+            return (
+                not value.args and not value.keywords and self._external_name(value.func, klass.module) == "enum.auto"
+            )
+        try:
+            ast.literal_eval(value)
+        except ValueError, TypeError, SyntaxError:
+            return False
+        return True
+
+    def _is_enum_class(self, klass: _Class, depth: int) -> bool:
+        if depth > MAX_HOPS or not isinstance(klass.node, ast.ClassDef):
+            return False
+        for base in klass.node.bases:
+            if self._external_name(base, klass.module) in ENUM_BASES:
+                return True
+            try:
+                target = self._ref(base, klass.module)
+            except RejectError:
+                continue
+            if isinstance(target, _Class) and self._is_enum_class(target, depth + 1):
+                return True
+        return False
+
     # a pydantic dataclass field reads its `Field(...)` like a model's, and takes a base's default the same way
     def _pydantic_dataclass_field(
         self, stmt: ast.AnnAssign, key: str, klass: _Class, inherited: list[dict[str, _Attr]]
@@ -1933,10 +2596,9 @@ class _Resolver:
     def _field_metadata(self, annotation: ast.expr, module: _Module, depth: int = 0) -> list[ast.Call]:
         expr = annotation
         if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
-            try:
-                expr = ast.parse(expr.value.strip(), mode="eval").body
-            except SyntaxError:
+            if (parsed := parse_expression(expr.value)) is None:
                 return []
+            expr = parsed
         if depth > MAX_HOPS:
             return []
         if isinstance(expr, ast.Name | ast.Attribute):
@@ -2303,10 +2965,17 @@ class _Resolver:
         if info.form is None:
             msg = f"`{klass.name}` isn't a dataclass, NamedTuple or TypedDict"
             raise _invalid(msg)
-        if info.form == "dataclass" and not info.init:
+        if info.form in {"dataclass", "attrs"} and not info.init:
             msg = f"`{klass.name}` is a dataclass with init=False, which is not supported"
             raise _invalid(msg)
         sources = [source for source in info.fields.values() if source is not None]
+        if info.form == "attrs":
+            aliases = [source.attrs_alias for source in sources]
+            if any(alias is None or not alias.isidentifier() or iskeyword(alias) for alias in aliases) or len(
+                set(aliases)
+            ) != len(aliases):
+                msg = f"`{klass.name}` has invalid or duplicate constructor names"
+                raise _invalid(msg)
         if not sources:
             msg = f"`{klass.name}` has no fields"
             raise _invalid(msg)
@@ -2318,7 +2987,11 @@ class _Resolver:
             self._field(source, owner, names=names, reason=reason)
             for source in sources
             for names, reason in [
-                self._pydantic_names(info, source) if info.form in PYDANTIC_FORMS else ((source.key,), None)
+                self._pydantic_names(info, source)
+                if info.form in PYDANTIC_FORMS
+                else ((source.attrs_alias,), None)
+                if info.form == "attrs" and source.attrs_alias is not None
+                else ((source.key,), None)
             ]
         )
         form, matching = FORMS[info.form]
@@ -2353,6 +3026,90 @@ class _Resolver:
             env = self._bind(step.klass.name, self._params(step.klass), site)
         return env
 
+    @staticmethod
+    def _attrs_concrete(elem: Elem) -> bool:
+        return elem.leaf != "any" and (elem.item is None or _Resolver._attrs_concrete(elem.item))
+
+    def _attrs_converter_node(self, expr: ast.expr | None, module: _Module) -> tuple[ast.FunctionDef, _Module] | None:
+        seen: set[tuple[Path, str]] = set()
+        while isinstance(expr, ast.Name | ast.Attribute):
+            if isinstance(expr, ast.Attribute):
+                try:
+                    target = self._resolve_ref(expr.value, module, ())
+                except RejectError:
+                    target = None
+                if not isinstance(target, _ModuleRef):
+                    return None
+                module, expr = target.module, ast.Name(id=expr.attr, ctx=ast.Load())
+            key = (module.path, expr.id)
+            bindings = module.bindings.get(expr.id, [])
+            if key in seen or len(bindings) != 1 or bindings[0].tc:
+                return None
+            seen.add(key)
+            binding = bindings[0]
+            if binding.kind == "from":
+                target = self._find(module, binding.level, binding.module)
+                if target is None:
+                    return None
+                module, expr = target, ast.Name(id=binding.name, ctx=ast.Load())
+            elif binding.kind == "alias" and binding.expr is not None:
+                expr = binding.expr
+            elif isinstance(binding.node, ast.FunctionDef) and not binding.node.decorator_list:
+                return binding.node, module
+            else:
+                return None
+        return None
+
+    def _attrs_converter(self, source: _Source, output: _Node) -> Elem:
+        expr = source.converter
+        module = source.converter_module or source.module
+        if isinstance(expr, ast.Call) and self._external_name(expr.func, module) in {
+            "attrs.Converter",
+            "attr.Converter",
+        }:
+            if len(expr.args) != 1 or any(
+                option.arg not in {"takes_self", "takes_field"}
+                or not isinstance(option.value, ast.Constant)
+                or option.value.value is not False
+                for option in expr.keywords
+            ):
+                msg = f"field `{source.key}` has an unsupported converter"
+                raise _invalid(msg)
+            expr = expr.args[0]
+        found = self._attrs_converter_node(expr, module)
+        if found is not None:
+            node, module = found
+            args = node.args
+            positional = [*args.posonlyargs, *args.args]
+            if len(positional) == 1 and not (args.vararg or args.kwarg or args.kwonlyargs) and node.returns is not None:
+                annotation = positional[0].annotation
+                if annotation is not None:
+                    result = self._attrs_annotation_node(node.returns, module, {})
+                    input_ = _to_elem(self._scoped(annotation, module, (), {}), allow_none=True)
+                    if (
+                        result.none == output.none
+                        and frozenset(result.members) == frozenset(output.members)
+                        and self._attrs_concrete(input_)
+                    ):
+                        return input_
+        msg = f"field `{source.key}` has an unsupported converter signature"
+        raise _invalid(msg)
+
+    def _attrs_annotation_node(self, expr: ast.expr, module: _Module, env: dict[str, _Arg]) -> _Node:
+        self._attrs_annotation = True
+        try:
+            return self._scoped(expr, module, (), env)
+        finally:
+            self._attrs_annotation = False
+
+    def _field_elem(self, expr: ast.expr, source: _Source, owner: _Owner) -> Elem:
+        env = self._field_env(owner, source)
+        elem = _to_elem(self._scoped(expr, source.module, (), env), allow_none=True)
+        if source.converter is not None:
+            output = self._attrs_annotation_node(expr, source.module, env)
+            elem = self._attrs_converter(source, output)
+        return elem
+
     def _field(
         self, source: _Source, owner: _Owner, *, names: tuple[str, ...] | None, reason: str | None
     ) -> NamedField:
@@ -2360,7 +3117,7 @@ class _Resolver:
         self._in_field = True
         try:
             expr, override = self._strip_field(source.annotation, source.module)
-            elem = _to_elem(self._scoped(expr, source.module, (), self._field_env(owner, source)), allow_none=True)
+            elem = self._field_elem(expr, source, owner)
         except RejectError as reject:
             notes = [f"field defined at {source.module.path}:{span.line}:{span.col}"]
             if owner.generic is not None:
