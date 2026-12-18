@@ -607,7 +607,7 @@ jobs:
           enable-cache: false
 
       - name: Attest rowx-core distributions
-        uses: astral-sh/attest-action@39b6ce43875c196a579e31635b11aa2a2036384a # v0.0.7
+        uses: astral-sh/attest-action@feb3cb0c981e24ce823147a4d0027be06c8276d5 # v0.0.8
         with:
           paths: dist/rowx-core/*
 
@@ -672,7 +672,7 @@ jobs:
           enable-cache: false
 
       - name: Attest rowx-postgres distributions
-        uses: astral-sh/attest-action@39b6ce43875c196a579e31635b11aa2a2036384a # v0.0.7
+        uses: astral-sh/attest-action@feb3cb0c981e24ce823147a4d0027be06c8276d5 # v0.0.8
         with:
           paths: dist/rowx-postgres/*
 
@@ -737,7 +737,7 @@ jobs:
           enable-cache: false
 
       - name: Attest rowx-sqlite distributions
-        uses: astral-sh/attest-action@39b6ce43875c196a579e31635b11aa2a2036384a # v0.0.7
+        uses: astral-sh/attest-action@feb3cb0c981e24ce823147a4d0027be06c8276d5 # v0.0.8
         with:
           paths: dist/rowx-sqlite/*
 
@@ -770,7 +770,7 @@ jobs:
           enable-cache: false
 
       - name: Attest rowx-embedded distributions
-        uses: astral-sh/attest-action@39b6ce43875c196a579e31635b11aa2a2036384a # v0.0.7
+        uses: astral-sh/attest-action@feb3cb0c981e24ce823147a4d0027be06c8276d5 # v0.0.8
         with:
           paths: dist/rowx-embedded/*
 
@@ -831,7 +831,7 @@ jobs:
           enable-cache: false
 
       - name: Attest rowx distributions
-        uses: astral-sh/attest-action@39b6ce43875c196a579e31635b11aa2a2036384a # v0.0.7
+        uses: astral-sh/attest-action@feb3cb0c981e24ce823147a4d0027be06c8276d5 # v0.0.8
         with:
           paths: dist/rowx/*
 
