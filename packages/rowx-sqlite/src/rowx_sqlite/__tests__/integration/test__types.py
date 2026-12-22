@@ -120,7 +120,7 @@ async def test_bytearray_and_memoryview_bind_as_blobs(conn: Connection) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("value", [True, False])
-async def test_boolean_round_trips(conn: Connection, value: bool) -> None:  # ruff: ignore[boolean-type-hint-positional-argument]
+async def test_boolean_round_trips(conn: Connection, value: bool) -> None:  # ruff: ignore[boolean-annotated-positional-parameter]
     await store(conn, "BOOLEAN", value)
     result = await query[bool](t"SELECT a FROM v").one(conn)
     assert result is value

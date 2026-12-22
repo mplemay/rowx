@@ -21,23 +21,23 @@ if TYPE_CHECKING:
 # `_txn_depth` counts the open transaction and savepoints. A `_begin` or `_savepoint` raises it exactly when it hands the
 # new one to its caller, so a caller whose await was cancelled can tell from it whether one opened
 class NativeConnection[S](Protocol):
-    async def _fetch(  # ruff: ignore[too-many-arguments, too-many-positional-arguments]
+    async def _fetch(  # ruff: ignore[too-many-parameters, too-many-positional-parameters]
         self,
         sql: str,
         params: list[object],
         mask: Sequence[int] | None,
-        scalar: bool,  # ruff: ignore[boolean-type-hint-positional-argument]
-        limit_one: bool,  # ruff: ignore[boolean-type-hint-positional-argument]
+        scalar: bool,  # ruff: ignore[boolean-annotated-positional-parameter]
+        limit_one: bool,  # ruff: ignore[boolean-annotated-positional-parameter]
         arity: int | None,
         shape: S | None,
     ) -> list[object]: ...
 
-    def _stream(  # ruff: ignore[too-many-arguments, too-many-positional-arguments]
+    def _stream(  # ruff: ignore[too-many-parameters, too-many-positional-parameters]
         self,
         sql: str,
         params: list[object],
         mask: Sequence[int] | None,
-        scalar: bool,  # ruff: ignore[boolean-type-hint-positional-argument]
+        scalar: bool,  # ruff: ignore[boolean-annotated-positional-parameter]
         arity: int | None,
         batch_size: int,
         shape: S | None,
@@ -50,7 +50,7 @@ class NativeConnection[S](Protocol):
     async def _savepoint(self) -> int: ...
     async def _release_savepoint(self, n: int) -> object: ...
     async def _rollback_to_savepoint(self, n: int) -> object: ...
-    def _end_transaction(self, commit: bool) -> Awaitable[None]: ...  # ruff: ignore[boolean-type-hint-positional-argument]
+    def _end_transaction(self, commit: bool) -> Awaitable[None]: ...  # ruff: ignore[boolean-annotated-positional-parameter]
     @property
     def closed(self) -> bool: ...
     @property
@@ -103,13 +103,13 @@ class BaseConnection[I: NativeConnection[Any], S]:
         self._pool = None
         return impl
 
-    async def _fetch(  # ruff: ignore[too-many-arguments, too-many-positional-arguments]
+    async def _fetch(  # ruff: ignore[too-many-parameters, too-many-positional-parameters]
         self,
         sql: str,
         params: list[object],
         mask: Sequence[int] | None,
-        scalar: bool,  # ruff: ignore[boolean-type-hint-positional-argument]
-        limit_one: bool,  # ruff: ignore[boolean-type-hint-positional-argument]
+        scalar: bool,  # ruff: ignore[boolean-annotated-positional-parameter]
+        limit_one: bool,  # ruff: ignore[boolean-annotated-positional-parameter]
         arity: int | None,
         shape: ShapeSpec | S | None,
     ) -> list[object]:
@@ -122,12 +122,12 @@ class BaseConnection[I: NativeConnection[Any], S]:
             self._note_failure()
             raise
 
-    def _stream(  # ruff: ignore[too-many-arguments, too-many-positional-arguments]
+    def _stream(  # ruff: ignore[too-many-parameters, too-many-positional-parameters]
         self,
         sql: str,
         params: list[object],
         mask: Sequence[int] | None,
-        scalar: bool,  # ruff: ignore[boolean-type-hint-positional-argument]
+        scalar: bool,  # ruff: ignore[boolean-annotated-positional-parameter]
         arity: int | None,
         batch_size: int,
         shape: ShapeSpec | S | None,

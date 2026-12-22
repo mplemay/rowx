@@ -20,23 +20,23 @@ class Executor(Protocol):
     @property
     def compiler(self) -> Compiler: ...
 
-    async def _fetch(  # ruff: ignore[too-many-arguments, too-many-positional-arguments]
+    async def _fetch(  # ruff: ignore[too-many-parameters, too-many-positional-parameters]
         self,
         sql: str,
         params: list[object],
         mask: Sequence[int] | None,
-        scalar: bool,  # ruff: ignore[boolean-type-hint-positional-argument]
-        limit_one: bool,  # ruff: ignore[boolean-type-hint-positional-argument]
+        scalar: bool,  # ruff: ignore[boolean-annotated-positional-parameter]
+        limit_one: bool,  # ruff: ignore[boolean-annotated-positional-parameter]
         arity: int | None,
         shape: ShapeSpec | None,
     ) -> list[object]: ...
 
-    def _stream(  # ruff: ignore[too-many-arguments, too-many-positional-arguments]
+    def _stream(  # ruff: ignore[too-many-parameters, too-many-positional-parameters]
         self,
         sql: str,
         params: list[object],
         mask: Sequence[int] | None,
-        scalar: bool,  # ruff: ignore[boolean-type-hint-positional-argument]
+        scalar: bool,  # ruff: ignore[boolean-annotated-positional-parameter]
         arity: int | None,
         batch_size: int,
         shape: ShapeSpec | None,

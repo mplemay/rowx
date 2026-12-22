@@ -89,18 +89,18 @@ def test_view_in_other_schema_resolves_its_own_table(schema: str) -> None:
         f"CREATE SCHEMA {other}",
         # a `users` in the view's schema whose id is nullable, while the checker's own `users` has a NOT NULL id
         f"CREATE TABLE {other}.users (id int, name text)",
-        f"CREATE VIEW {other}.v AS SELECT id, name FROM {other}.users",  # ruff: ignore[hardcoded-sql-expression]
+        f"CREATE VIEW {other}.v AS SELECT id, name FROM {other}.users",  # ruff: ignore[suspicious-sql-string-construction]
         # the other way round: the view's table is NOT NULL, while the checker's `strict` is nullable
         f"CREATE TABLE {other}.strict (id int NOT NULL)",
-        f"CREATE VIEW {other}.sv AS SELECT id FROM {other}.strict",  # ruff: ignore[hardcoded-sql-expression]
+        f"CREATE VIEW {other}.sv AS SELECT id FROM {other}.strict",  # ruff: ignore[suspicious-sql-string-construction]
         "CREATE TABLE strict (id int)",
     )
     try:
-        assert verdicts(schema, f"SELECT id FROM {other}.v") == [(True, "ForeignOrView")]  # ruff: ignore[hardcoded-sql-expression]
-        assert verdicts(schema, f"SELECT id FROM {other}.sv") == [(False, "ViewColumn")]  # ruff: ignore[hardcoded-sql-expression]
+        assert verdicts(schema, f"SELECT id FROM {other}.v") == [(True, "ForeignOrView")]  # ruff: ignore[suspicious-sql-string-construction]
+        assert verdicts(schema, f"SELECT id FROM {other}.sv") == [(False, "ViewColumn")]  # ruff: ignore[suspicious-sql-string-construction]
         # an unqualified name in the definition, bound when the view was created with its own schema first on the path
         other_first = make_conninfo(schema, options=f"-c search_path={other}")
-        assert verdicts(other_first, f"SELECT id FROM {other}.sv") == [(False, "ViewColumn")]  # ruff: ignore[hardcoded-sql-expression]
+        assert verdicts(other_first, f"SELECT id FROM {other}.sv") == [(False, "ViewColumn")]  # ruff: ignore[suspicious-sql-string-construction]
     finally:
         execute(schema, f"DROP SCHEMA {other} CASCADE")
 
@@ -136,7 +136,7 @@ def test_view_over_unreadable_tables_is_nullable(schema: str) -> None:
     try:
         # the superuser can read `users`, so the invoker view is analysed
         assert verdicts(schema, "SELECT id FROM si") == [(False, "ViewColumn")]
-        dsn = make_conninfo(schema, user=role, password="x")  # ruff: ignore[hardcoded-password-func-arg]
+        dsn = make_conninfo(schema, user=role, password="x")  # ruff: ignore[hardcoded-password-argument]
         schema_name = str(conninfo_to_dict(schema)["options"]).rsplit("=", 1)[1]
         execute(
             schema,
@@ -154,7 +154,7 @@ def test_view_over_unreadable_tables_is_nullable(schema: str) -> None:
 def test_view_depth_limit_falls_back(schema: str) -> None:
     execute(schema, "CREATE VIEW d0 AS SELECT id FROM users")
     for i in range(1, 10):
-        execute(schema, f"CREATE VIEW d{i} AS SELECT id FROM d{i - 1}")  # ruff: ignore[hardcoded-sql-expression]
+        execute(schema, f"CREATE VIEW d{i} AS SELECT id FROM d{i - 1}")  # ruff: ignore[suspicious-sql-string-construction]
     assert verdicts(schema, "SELECT id FROM d7") == [(False, "ViewColumn")]
     # a chain deeper than 8 views is not followed to the table
     assert verdicts(schema, "SELECT id FROM d9") == [(True, "ForeignOrView")]

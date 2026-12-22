@@ -41,8 +41,8 @@ class FakeImpl:
         _sql: str,
         _params: list[object],
         mask: list[int] | None,
-        scalar: bool,  # ruff: ignore[boolean-type-hint-positional-argument]
-        _limit_one: bool,  # ruff: ignore[boolean-type-hint-positional-argument]
+        scalar: bool,  # ruff: ignore[boolean-annotated-positional-parameter]
+        _limit_one: bool,  # ruff: ignore[boolean-annotated-positional-parameter]
         arity: int | None,
         shape: object,
     ) -> list[object]:
@@ -56,7 +56,7 @@ def evaluate(monkeypatch: pytest.MonkeyPatch) -> Evaluate:
         # a class resolves its annotations in its module, so the source runs in a registered one that goes with the test
         module = types.ModuleType("conformance_row")
         monkeypatch.setitem(sys.modules, "conformance_row", module)
-        exec(PRELUDE + source, module.__dict__)  # ruff: ignore[exec-builtin]
+        exec(PRELUDE + source, module.__dict__)  # ruff: ignore[exec]
         return module.T
 
     return run

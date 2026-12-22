@@ -407,8 +407,8 @@ async def run_nullability(dsn: str, cells: list[tuple[str, Leaf, bool]]) -> list
 def test_nullability_matrix(schema: str) -> None:
     types = column_types()
     create_tables(schema, types)
-    statements = [f"SELECT n{index} FROM agree_nullable" for index in range(len(types))]  # ruff: ignore[hardcoded-sql-expression]
-    statements += [f"SELECT c{index} FROM agree_not_null" for index in range(len(types))]  # ruff: ignore[hardcoded-sql-expression]
+    statements = [f"SELECT n{index} FROM agree_nullable" for index in range(len(types))]  # ruff: ignore[suspicious-sql-string-construction]
+    statements += [f"SELECT c{index} FROM agree_not_null" for index in range(len(types))]  # ruff: ignore[suspicious-sql-string-construction]
     outcomes = asyncio.run(describe_all([schema], statements, TIMEOUT_MS))
     columns = {sql: describe_columns(outcomes, sql)[0] for sql in statements}
 
@@ -567,14 +567,14 @@ def test_param_matrix(schema: str) -> None:
     statements = {sql.decl: f"SELECT $1::{sql.decl}" for sql in types}
     outcomes = asyncio.run(describe_all([schema], list(statements.values()), TIMEOUT_MS))
     namespace: dict[str, Any] = {}
-    exec(PRELUDE, namespace)  # ruff: ignore[exec-builtin]
+    exec(PRELUDE, namespace)  # ruff: ignore[exec]
     evidence: dict[str, Any] = {}
     for source in PARAM_VALUES:
         tree = ast.parse(PRELUDE + source)
         evidence[source] = ParamInference(tree, backend=PG_RULES).infer(tree.body[-1].value)  # ty: ignore[missing-attribute]
 
     cells = [(sql, source) for sql in types for source in PARAM_VALUES]
-    runtime = asyncio.run(run_params(schema, [(sql.decl, eval(source, namespace)) for sql, source in cells]))  # ruff: ignore[suspicious-eval-usage]
+    runtime = asyncio.run(run_params(schema, [(sql.decl, eval(source, namespace)) for sql, source in cells]))  # ruff: ignore[eval]
     problems: list[str] = []
     evident = 0
     for (sql, source), outcome in zip(cells, runtime, strict=True):

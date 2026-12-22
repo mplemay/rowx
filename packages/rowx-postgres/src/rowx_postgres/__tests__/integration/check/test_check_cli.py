@@ -960,7 +960,7 @@ def annotation():
     return int
 def run():
     query[Annotated[int, annotation()]](t'INSERT INTO inspect_sentinel VALUES (1) RETURNING id AS "value!"')
-""",  # ruff: ignore[hardcoded-sql-expression]
+""",  # ruff: ignore[suspicious-sql-string-construction]
     )
     result = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true]
         [str(Path(sys.executable).with_name("rowx")), "check", str(path), "--database-url", schema, "--inspect"],

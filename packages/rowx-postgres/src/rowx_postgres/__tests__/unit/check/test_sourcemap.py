@@ -37,7 +37,7 @@ def runtime_sql(source: str, index: int = 0) -> str:
     templates = [n for n in ast.walk(ast.parse(source)) if isinstance(n, ast.Call) and n.args]
     call = templates[index]
     expression = compile(ast.Expression(call.args[0]), "<sample>", "eval")
-    compiled, _ = compile_template(eval(expression, {"x": 1, "y": 1}), dynamic=False)  # ruff: ignore[suspicious-eval-usage]
+    compiled, _ = compile_template(eval(expression, {"x": 1, "y": 1}), dynamic=False)  # ruff: ignore[eval]
     return compiled.sql
 
 
@@ -243,7 +243,7 @@ def generated_sql(source: str) -> str:
     call = next(n for n in ast.walk(tree) if isinstance(n, ast.Call) and n.args)
     code = compile(ast.Expression(call.args[0]), "<case>", "eval")
     namespace = {"x": 1, "y": 2, "f": lambda *_: 3}
-    template = eval(code, namespace)  # ruff: ignore[suspicious-eval-usage]
+    template = eval(code, namespace)  # ruff: ignore[eval]
     # the runtime rejects a NUL in the SQL text, which the generator emits on purpose to exercise escapes
     if any("\x00" in text for text in template.strings):
         return compile_parts(template.strings).sql

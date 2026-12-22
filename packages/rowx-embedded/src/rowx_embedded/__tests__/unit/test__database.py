@@ -263,7 +263,7 @@ def test_a_database_is_a_pool_with_one_session() -> None:
         ("host", ConnectOptions(host="x")),
         ("port", ConnectOptions(port=5432)),
         ("user", ConnectOptions(user="x")),
-        ("password", ConnectOptions(password="x")),  # ruff: ignore[hardcoded-password-func-arg]
+        ("password", ConnectOptions(password="x")),  # ruff: ignore[hardcoded-password-argument]
         ("sslmode", ConnectOptions(sslmode="require")),
     ],
 )

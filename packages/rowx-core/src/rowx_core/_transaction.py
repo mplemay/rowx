@@ -58,7 +58,7 @@ async def open_or_undo[T](impl: NativeConnection[Any], depth: int, opening: Awai
                     # waited on, not awaited, so a second cancellation stops only the wait and never the undo
                     await wait((undo,))
                     undo.result()
-            except Exception as undo_error:  # ruff: ignore[blind-except]
+            except Exception as undo_error:  # ruff: ignore[catch-exception-or-base-exception]
                 exc.add_note(f"undoing the transaction it opened also failed: {undo_error}")
         raise
 
@@ -101,13 +101,13 @@ class BaseTransaction[I: NativeConnection[Any], S]:
             msg = "the transaction has not started; use it with `async with`"
             raise InterfaceError(msg)
 
-    async def _fetch(  # ruff: ignore[too-many-arguments, too-many-positional-arguments]
+    async def _fetch(  # ruff: ignore[too-many-parameters, too-many-positional-parameters]
         self,
         sql: str,
         params: list[object],
         mask: Sequence[int] | None,
-        scalar: bool,  # ruff: ignore[boolean-type-hint-positional-argument]
-        limit_one: bool,  # ruff: ignore[boolean-type-hint-positional-argument]
+        scalar: bool,  # ruff: ignore[boolean-annotated-positional-parameter]
+        limit_one: bool,  # ruff: ignore[boolean-annotated-positional-parameter]
         arity: int | None,
         shape: ShapeSpec | S | None,
     ) -> list[object]:
@@ -115,12 +115,12 @@ class BaseTransaction[I: NativeConnection[Any], S]:
         # the connection records failures, so queries run on it directly are tracked as well
         return await self._conn._fetch(sql, params, mask, scalar, limit_one, arity, shape)  # ruff: ignore[private-member-access]
 
-    def _stream(  # ruff: ignore[too-many-arguments, too-many-positional-arguments]
+    def _stream(  # ruff: ignore[too-many-parameters, too-many-positional-parameters]
         self,
         sql: str,
         params: list[object],
         mask: Sequence[int] | None,
-        scalar: bool,  # ruff: ignore[boolean-type-hint-positional-argument]
+        scalar: bool,  # ruff: ignore[boolean-annotated-positional-parameter]
         arity: int | None,
         batch_size: int,
         shape: ShapeSpec | S | None,

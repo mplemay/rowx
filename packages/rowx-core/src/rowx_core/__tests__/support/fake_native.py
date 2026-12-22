@@ -41,27 +41,27 @@ class FakeNative:
         if self.failure is not None:
             raise self.failure
 
-    async def _fetch(  # ruff: ignore[too-many-arguments, too-many-positional-arguments]
+    async def _fetch(  # ruff: ignore[too-many-parameters, too-many-positional-parameters]
         self,
         sql: str,
         params: list[object],
-        mask: Sequence[int] | None,  # ruff: ignore[unused-method-argument]
-        scalar: bool,  # ruff: ignore[unused-method-argument, boolean-type-hint-positional-argument]
-        limit_one: bool,  # ruff: ignore[unused-method-argument, boolean-type-hint-positional-argument]
-        arity: int | None,  # ruff: ignore[unused-method-argument]
+        mask: Sequence[int] | None,  # ruff: ignore[unused-method-parameter]
+        scalar: bool,  # ruff: ignore[unused-method-parameter, boolean-annotated-positional-parameter]
+        limit_one: bool,  # ruff: ignore[unused-method-parameter, boolean-annotated-positional-parameter]
+        arity: int | None,  # ruff: ignore[unused-method-parameter]
         shape: object,
     ) -> list[object]:
         self._record("fetch", sql, params, shape)
         return [1]
 
-    def _stream(  # ruff: ignore[too-many-arguments, too-many-positional-arguments]
+    def _stream(  # ruff: ignore[too-many-parameters, too-many-positional-parameters]
         self,
         sql: str,
-        params: list[object],  # ruff: ignore[unused-method-argument]
-        mask: Sequence[int] | None,  # ruff: ignore[unused-method-argument]
-        scalar: bool,  # ruff: ignore[unused-method-argument, boolean-type-hint-positional-argument]
-        arity: int | None,  # ruff: ignore[unused-method-argument]
-        batch_size: int,  # ruff: ignore[unused-method-argument]
+        params: list[object],  # ruff: ignore[unused-method-parameter]
+        mask: Sequence[int] | None,  # ruff: ignore[unused-method-parameter]
+        scalar: bool,  # ruff: ignore[unused-method-parameter, boolean-annotated-positional-parameter]
+        arity: int | None,  # ruff: ignore[unused-method-parameter]
+        batch_size: int,  # ruff: ignore[unused-method-parameter]
         shape: object,
     ) -> FakeStream:
         self._record("stream", sql, shape)
@@ -95,7 +95,7 @@ class FakeNative:
 
     def _end_transaction(
         self,
-        commit: bool,  # ruff: ignore[boolean-type-hint-positional-argument]
+        commit: bool,  # ruff: ignore[boolean-annotated-positional-parameter]
     ) -> Awaitable[None]:
         # a busy connection raises when called, before anything is awaited
         if self.end_failure is not None:

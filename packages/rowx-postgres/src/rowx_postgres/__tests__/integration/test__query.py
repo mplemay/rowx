@@ -91,7 +91,7 @@ class Spans:
 class Flaky:
     id: int
 
-    def __init__(self, *, id: int) -> None:  # ruff: ignore[builtin-argument-shadowing]
+    def __init__(self, *, id: int) -> None:  # ruff: ignore[builtin-parameter-shadowing]
         if id == 3:
             msg = "three"
             raise ValueError(msg)
@@ -555,7 +555,7 @@ VALUES_SQL: Final[str] = (
 @pytest.mark.parametrize("strict", [False, True])
 def test_value_classes_pass_through_a_model_and_a_pydantic_dataclass_unchanged(
     schema: str,
-    strict: bool,  # ruff: ignore[boolean-type-hint-positional-argument]
+    strict: bool,  # ruff: ignore[boolean-annotated-positional-parameter]
 ) -> None:
     plain = run_on(
         schema,
@@ -785,7 +785,7 @@ def test_methods_are_coroutine_functions() -> None:
     assert inspect.iscoroutinefunction(query.execute)
 
 
-async def fetch(  # ruff: ignore[too-many-arguments]
+async def fetch(  # ruff: ignore[too-many-parameters]
     conn: ConnectionImpl,
     sql: str,
     *,

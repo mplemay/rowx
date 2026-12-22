@@ -214,7 +214,7 @@ def _compare_untyped(
 
 
 # `subject` is the field of a named row, such as `field "age" of `User``; a tuple element has none
-def _compare_element(  # ruff: ignore[too-many-arguments, too-many-positional-arguments]
+def _compare_element(  # ruff: ignore[too-many-parameters, too-many-positional-parameters]
     column: ColumnDesc,
     index: int,
     elem: Elem,
@@ -422,7 +422,7 @@ def _array_leaf(evident: ParamType) -> ParamType | None:
     return item
 
 
-def _param_finding(  # ruff: ignore[too-many-arguments, too-many-positional-arguments]
+def _param_finding(  # ruff: ignore[too-many-parameters, too-many-positional-parameters]
     index: int,
     type_name: str,
     key: str,
@@ -451,7 +451,7 @@ def _element_finding(
     return _param_finding(index, type_name, element_key, evident, "whose element", rules)
 
 
-def compare_param_result(  # ruff: ignore[too-many-arguments, too-many-positional-arguments]
+def compare_param_result(  # ruff: ignore[too-many-parameters, too-many-positional-parameters]
     index: int,
     type_name: str,
     type_key: str | None,
@@ -474,7 +474,7 @@ def compare_param_result(  # ruff: ignore[too-many-arguments, too-many-positiona
     return None, True
 
 
-def compare_param(  # ruff: ignore[too-many-arguments, too-many-positional-arguments]
+def compare_param(  # ruff: ignore[too-many-parameters, too-many-positional-parameters]
     index: int,
     type_name: str,
     type_key: str | None,

@@ -33,14 +33,14 @@ def test_lateral_on_outer_join(schema: str) -> None:
 
 # correct: a window function over an outer join hides the join behind a subquery scan, so the boundary rule promotes it
 def test_window_over_outer_join(schema: str) -> None:
-    sql = f"SELECT x.t FROM (SELECT p.title AS t, row_number() OVER () {JOIN}) x"  # ruff: ignore[hardcoded-sql-expression]
+    sql = f"SELECT x.t FROM (SELECT p.title AS t, row_number() OVER () {JOIN}) x"  # ruff: ignore[suspicious-sql-string-construction]
     assert verdicts(schema, sql) == [(True, "ScanBoundary")]
 
 
 # correct: a nested CTE chain is promoted at the outermost scan boundary
 def test_nested_cte_chain(schema: str) -> None:
     sql = (
-        f"WITH a AS MATERIALIZED (SELECT p.title {JOIN}), "  # ruff: ignore[hardcoded-sql-expression]
+        f"WITH a AS MATERIALIZED (SELECT p.title {JOIN}), "  # ruff: ignore[suspicious-sql-string-construction]
         "b AS MATERIALIZED (SELECT title FROM a) SELECT title FROM b"
     )
     assert verdicts(schema, sql) == [(True, "ScanBoundary")]
@@ -48,7 +48,7 @@ def test_nested_cte_chain(schema: str) -> None:
 
 # correct: a scan-boundary column from the non-null side keeps its catalog verdict (it was the limit #105 fixed)
 def test_scan_boundary_over_promotes(schema: str) -> None:
-    sql = f"SELECT x.id, x.title FROM (SELECT u.id, p.title, row_number() OVER () {JOIN}) x"  # ruff: ignore[hardcoded-sql-expression]
+    sql = f"SELECT x.id, x.title FROM (SELECT u.id, p.title, row_number() OVER () {JOIN}) x"  # ruff: ignore[suspicious-sql-string-construction]
     assert verdicts(schema, sql) == [(False, "NotNullColumn"), (True, "ScanBoundary")]
 
 

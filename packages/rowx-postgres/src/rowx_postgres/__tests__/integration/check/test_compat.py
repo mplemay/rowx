@@ -115,7 +115,7 @@ XML_ROLLOUT = (
 )
 
 
-def assert_rollout(  # ruff: ignore[too-many-arguments, too-many-positional-arguments]
+def assert_rollout(  # ruff: ignore[too-many-parameters, too-many-positional-parameters]
     tmp_path: Path,
     dsn: str | None,
     base_sql: str,
@@ -147,7 +147,7 @@ def assert_rollout(  # ruff: ignore[too-many-arguments, too-many-positional-argu
 
 @pytest.mark.server(needs="create-database")
 @pytest.mark.parametrize(ROLLOUT_NAMES, [*ROLLOUT_CASES, XML_ROLLOUT])
-def test_rollout_directions(  # ruff: ignore[too-many-arguments, too-many-positional-arguments]
+def test_rollout_directions(  # ruff: ignore[too-many-parameters, too-many-positional-parameters]
     tmp_path: Path,
     schema: str,
     base_sql: str,
@@ -305,7 +305,7 @@ def test_cross_schema_timeout_identifies_phase(
     ("sqlstate", "expected"),
     [("53200", 2), ("53100", 2), ("55P03", 2), ("55006", 2), ("42501", 2), ("40P01", 2), ("40001", 2), ("42703", 1)],
 )
-def test_cross_schema_database_failure_classification(  # ruff: ignore[too-many-arguments, too-many-positional-arguments]
+def test_cross_schema_database_failure_classification(  # ruff: ignore[too-many-parameters, too-many-positional-parameters]
     tmp_path: Path,
     schema: str,
     monkeypatch: pytest.MonkeyPatch,
@@ -347,7 +347,7 @@ def test_cross_schema_database_failure_classification(  # ruff: ignore[too-many-
 # `check-compat` builds each revision's schema in memory on `embedded://`, one instance per describe worker
 @embedded_only
 @pytest.mark.parametrize(ROLLOUT_NAMES, ROLLOUT_CASES)
-def test_rollout_directions_on_embedded(  # ruff: ignore[too-many-arguments, too-many-positional-arguments]
+def test_rollout_directions_on_embedded(  # ruff: ignore[too-many-parameters, too-many-positional-parameters]
     tmp_path: Path,
     base_sql: str,
     head_sql: str,

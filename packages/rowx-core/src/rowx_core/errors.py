@@ -51,7 +51,7 @@ class DatabaseError(Error):
     code: str | None
 
     # the Rust side builds it with a positional tuple, so `code` cannot be keyword-only
-    def __init__(  # ruff: ignore[too-many-arguments, too-many-positional-arguments]
+    def __init__(  # ruff: ignore[too-many-parameters, too-many-positional-parameters]
         self,
         sqlstate: str,
         message: str,
@@ -77,7 +77,7 @@ class DatabaseError(Error):
         return type(self), (self.sqlstate, self.message, self.detail, self.hint, self.position, self.code)
 
 
-class RowNotFound(Error):  # ruff: ignore[error-suffix-on-exception-name]
+class RowNotFound(Error):  # ruff: ignore[exception-class-without-error-suffix]
     pass
 
 
@@ -209,12 +209,12 @@ class MigrationFailedError(MigrateError):
     applied: tuple[_AppliedMigration, ...]
     error: DatabaseError
 
-    def __init__(  # ruff: ignore[too-many-arguments, too-many-positional-arguments]
+    def __init__(  # ruff: ignore[too-many-parameters, too-many-positional-parameters]
         self,
         message: str,
         version: int,
         path: Path | None,
-        dirty: bool,  # ruff: ignore[boolean-type-hint-positional-argument]
+        dirty: bool,  # ruff: ignore[boolean-annotated-positional-parameter]
         applied: tuple[_AppliedMigration, ...],
         error: DatabaseError,
     ) -> None:

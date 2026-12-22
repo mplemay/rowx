@@ -25,7 +25,7 @@ def evaluate(monkeypatch: pytest.MonkeyPatch) -> Evaluate:
         # a class resolves its annotations in its module, so the source runs in a registered one that goes with the test
         module = types.ModuleType("conformance_row")
         monkeypatch.setitem(sys.modules, "conformance_row", module)
-        exec(PRELUDE + source, module.__dict__)  # ruff: ignore[exec-builtin]
+        exec(PRELUDE + source, module.__dict__)  # ruff: ignore[exec]
         return module.T
 
     return run
@@ -69,7 +69,7 @@ def test_unhashable_annotation_is_not_cached(evaluate: Evaluate) -> None:
 def test_alias_depth_limit() -> None:
     ns: dict[str, object] = {}
     lines = ["type A0 = int"] + [f"type A{i} = A{i - 1}" for i in range(1, 20)]
-    exec("\n".join(lines), ns)  # ruff: ignore[exec-builtin]
+    exec("\n".join(lines), ns)  # ruff: ignore[exec]
     with pytest.raises(InterfaceError):
         row_plan(ns["A19"])
     assert row_plan(ns["A10"]).kind == "scalar"
@@ -1306,7 +1306,7 @@ def test_generic_bases_deeper_than_the_depth_limit_are_rejected(evaluate: Evalua
 def test_a_generic_alias_chain_is_followed_to_the_depth_limit_and_no_further() -> None:
     namespace: dict[str, object] = {}
     lines = ["type A0[X] = tuple[X, str]"] + [f"type A{i}[X] = A{i - 1}[X]" for i in range(1, MAX_ALIAS_DEPTH + 1)]
-    exec("\n".join(lines), namespace)  # ruff: ignore[exec-builtin]
+    exec("\n".join(lines), namespace)  # ruff: ignore[exec]
     assert row_plan(namespace[f"A{MAX_ALIAS_DEPTH - 1}"][int]).arity == 2  # ty: ignore[not-subscriptable]
     with pytest.raises(InterfaceError, match=f"alias chain deeper than {MAX_ALIAS_DEPTH}"):
         row_plan(namespace[f"A{MAX_ALIAS_DEPTH}"][int])  # ty: ignore[not-subscriptable]

@@ -79,7 +79,7 @@ async def call[T](executor: Connection | Pool, start: Callable[[ConnectionImpl |
 
 
 class Migrator:
-    def __init__(  # ruff: ignore[too-many-arguments]
+    def __init__(  # ruff: ignore[too-many-parameters]
         self,
         path: str | PathLike[str],
         /,
@@ -167,7 +167,7 @@ class Migrator:
         /,
         *,
         target: int | None = None,
-        all: bool = False,  # ruff: ignore[builtin-argument-shadowing]
+        all: bool = False,  # ruff: ignore[builtin-parameter-shadowing]
         dry_run: bool = False,
     ) -> tuple[MigrationResult, ...]:
         if all and target is not None:

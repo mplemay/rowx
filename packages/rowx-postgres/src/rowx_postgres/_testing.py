@@ -92,7 +92,7 @@ async def sweep_orphans(
                 await drop_database(server_dsn, info.name)
 
 
-async def _build(  # ruff: ignore[too-many-arguments]
+async def _build(  # ruff: ignore[too-many-parameters]
     server_dsn: str,
     lock: Connection,
     migrator: MigrationService | None,
@@ -125,7 +125,7 @@ async def _build(  # ruff: ignore[too-many-arguments]
         raise
 
 
-async def drop_stale(  # ruff: ignore[too-many-arguments]
+async def drop_stale(  # ruff: ignore[too-many-parameters]
     server_dsn: str,
     lock: Connection,
     project: str,
@@ -156,7 +156,7 @@ async def drop_stale(  # ruff: ignore[too-many-arguments]
 
 
 # reuses the template or builds it, under the build lock (`lock`) taken before the lookup
-async def prepare(  # ruff: ignore[too-many-arguments]
+async def prepare(  # ruff: ignore[too-many-parameters]
     server_dsn: str,
     lock: Connection,
     migrator: MigrationService | None,
@@ -201,7 +201,7 @@ async def prepare(  # ruff: ignore[too-many-arguments]
 
 # returns a connection that holds the session's claim on the template until it is closed. The claim is taken under the
 # build lock, so no other session's cleanup can drop the template between the lookup and the claim
-async def ensure_template(  # ruff: ignore[too-many-arguments]
+async def ensure_template(  # ruff: ignore[too-many-parameters]
     server_dsn: str,
     migrator: MigrationService | None,
     name: str,

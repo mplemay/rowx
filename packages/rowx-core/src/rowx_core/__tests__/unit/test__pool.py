@@ -16,12 +16,12 @@ class FakeConn:
         self.name = name
         self.streams: list[FakeStream] = []
 
-    def _stream(  # ruff: ignore[too-many-arguments, too-many-positional-arguments]
+    def _stream(  # ruff: ignore[too-many-parameters, too-many-positional-parameters]
         self,
         sql: str,
         params: list[object],
         mask: Sequence[int] | None,
-        scalar: bool,  # ruff: ignore[boolean-type-hint-positional-argument]
+        scalar: bool,  # ruff: ignore[boolean-annotated-positional-parameter]
         arity: int | None,
         batch_size: int,
         shape: object,
@@ -262,7 +262,7 @@ class NativePool:
         self.last = NativeConn(f"n{self.count}")
         return self.last
 
-    async def release(self, conn: NativeConn, reset_done: bool = False) -> None:  # ruff: ignore[boolean-type-hint-positional-argument, boolean-default-value-positional-argument]
+    async def release(self, conn: NativeConn, reset_done: bool = False) -> None:  # ruff: ignore[boolean-annotated-positional-parameter, boolean-positional-parameter-default]
         self.events.append(f"release {conn.name} {reset_done}")
 
     def _release_nowait(self, conn: NativeConn) -> None:
@@ -271,33 +271,33 @@ class NativePool:
     async def discard(self, conn: NativeConn) -> None:
         self.events.append(f"discard {conn.name}")
 
-    async def _fetch(  # ruff: ignore[too-many-arguments, too-many-positional-arguments]
+    async def _fetch(  # ruff: ignore[too-many-parameters, too-many-positional-parameters]
         self,
         sql: str,
-        params: list[object],  # ruff: ignore[unused-method-argument]
-        mask: Sequence[int] | None,  # ruff: ignore[unused-method-argument]
-        scalar: bool,  # ruff: ignore[unused-method-argument, boolean-type-hint-positional-argument]
-        limit_one: bool,  # ruff: ignore[unused-method-argument, boolean-type-hint-positional-argument]
-        arity: int | None,  # ruff: ignore[unused-method-argument]
+        params: list[object],  # ruff: ignore[unused-method-parameter]
+        mask: Sequence[int] | None,  # ruff: ignore[unused-method-parameter]
+        scalar: bool,  # ruff: ignore[unused-method-parameter, boolean-annotated-positional-parameter]
+        limit_one: bool,  # ruff: ignore[unused-method-parameter, boolean-annotated-positional-parameter]
+        arity: int | None,  # ruff: ignore[unused-method-parameter]
         shape: object,
     ) -> list[object]:
         self.events.append(f"fetch {sql} {shape}")
         return [1]
 
-    def _stream(  # ruff: ignore[too-many-arguments, too-many-positional-arguments]
+    def _stream(  # ruff: ignore[too-many-parameters, too-many-positional-parameters]
         self,
         sql: str,
-        params: list[object],  # ruff: ignore[unused-method-argument]
-        mask: Sequence[int] | None,  # ruff: ignore[unused-method-argument]
-        scalar: bool,  # ruff: ignore[unused-method-argument, boolean-type-hint-positional-argument]
-        arity: int | None,  # ruff: ignore[unused-method-argument]
-        batch_size: int,  # ruff: ignore[unused-method-argument]
-        shape: object,  # ruff: ignore[unused-method-argument]
+        params: list[object],  # ruff: ignore[unused-method-parameter]
+        mask: Sequence[int] | None,  # ruff: ignore[unused-method-parameter]
+        scalar: bool,  # ruff: ignore[unused-method-parameter, boolean-annotated-positional-parameter]
+        arity: int | None,  # ruff: ignore[unused-method-parameter]
+        batch_size: int,  # ruff: ignore[unused-method-parameter]
+        shape: object,  # ruff: ignore[unused-method-parameter]
     ) -> FakeStream:
         self.events.append(f"stream {sql}")
         return FakeStream("native", ())
 
-    async def _execute(self, sql: str, params: list[object]) -> int:  # ruff: ignore[unused-method-argument]
+    async def _execute(self, sql: str, params: list[object]) -> int:  # ruff: ignore[unused-method-parameter]
         self.events.append(f"execute {sql}")
         return 1
 
@@ -402,7 +402,7 @@ def test_a_deferred_native_pool_raises_until_it_exists() -> None:
         def _native(self, options: str, /) -> NativePool | None:
             return None
 
-    pool = Deferred("t", lambda options: native, acquire_timeout=1.0)  # ruff: ignore[unused-lambda-argument]
+    pool = Deferred("t", lambda options: native, acquire_timeout=1.0)  # ruff: ignore[unused-lambda-parameter]
     with pytest.raises(InterfaceError, match="the pool has not started"):
         pool.terminate()
     pool._inner = pool._build("t")

@@ -590,7 +590,7 @@ def test_four_concurrent_instances_keep_their_own_data(private_tmp: Path) -> Non
     def work(index: int) -> None:
         try:
             sums[index] = exercise(index)
-        except BaseException as error:  # ruff: ignore[blind-except]
+        except BaseException as error:  # ruff: ignore[catch-exception-or-base-exception]
             errors.append(error)
 
     threads = [threading.Thread(target=work, args=(index,)) for index in range(4)]

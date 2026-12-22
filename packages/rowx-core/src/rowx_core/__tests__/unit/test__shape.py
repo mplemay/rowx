@@ -3,7 +3,7 @@ from rowx_core._shape import native_shape
 
 
 class FakeShape:
-    def __init__(  # ruff: ignore[too-many-arguments]
+    def __init__(  # ruff: ignore[too-many-parameters]
         self,
         ctor: type,
         form: str,

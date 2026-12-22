@@ -284,7 +284,7 @@ def infer(source: str) -> ParamType | None:
 
 def run(source: str) -> object:
     namespace: dict[str, object] = {}
-    exec(compile(source, "<case>", "exec"), namespace)  # ruff: ignore[exec-builtin]
+    exec(compile(source, "<case>", "exec"), namespace)  # ruff: ignore[exec]
     template = namespace["result"]
     assert isinstance(template, Template)
     return template.interpolations[0].value

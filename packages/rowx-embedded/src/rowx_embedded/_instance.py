@@ -113,7 +113,7 @@ def in_thread[T](work: Callable[[], T]) -> Awaitable[T]:
     def run() -> None:
         try:
             future.set_result(work())
-        except BaseException as error:  # ruff: ignore[blind-except]
+        except BaseException as error:  # ruff: ignore[catch-exception-or-base-exception]
             future.set_exception(error)
 
     Thread(target=run, daemon=True).start()
@@ -234,7 +234,7 @@ async def start_owned(directory: str | None, snapshot: bytes | None = None) -> E
     def work() -> None:
         try:
             future.set_result(start_blocking(directory, snapshot))
-        except BaseException as error:  # ruff: ignore[blind-except]
+        except BaseException as error:  # ruff: ignore[catch-exception-or-base-exception]
             future.set_exception(error)
 
     Thread(target=work).start()
