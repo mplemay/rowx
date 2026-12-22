@@ -16,7 +16,7 @@ import time
 import warnings
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, LiteralString
 
 import pytest
 import rowx_core.errors as rowx_core_errors
@@ -79,7 +79,7 @@ def wait_until(condition: Callable[[], bool], *, limit: float = 15.0) -> bool:
     return condition()
 
 
-def raw_one(dsn: str, sql: str) -> object:
+def raw_one(dsn: str, sql: LiteralString) -> object:
     with psycopg.connect(dsn, autocommit=True) as conn:
         row = conn.execute(sql).fetchone()
         return None if row is None else row[0]
@@ -663,7 +663,7 @@ def sleeping(dsn: str, seconds: int) -> threading.Thread:
     def sleep() -> None:
         # abandoning the instance ends this session; the error is the expected outcome
         with contextlib.suppress(psycopg.Error):
-            session.execute(f"SELECT pg_sleep({seconds})")
+            session.execute(f"SELECT pg_sleep({seconds})".encode())
         with contextlib.suppress(psycopg.Error):
             session.close()
 
@@ -1277,7 +1277,7 @@ def test_a_pipelined_batch_with_an_error_in_the_middle_resyncs(db: Instance) -> 
 # --- RESET / DISCARD detection ---------------------------------------------------------------------------------
 
 STARTUP_WORK_MEM: Final[str] = "5MB"
-CLIENT_WORK_MEM: Final[str] = "9MB"
+CLIENT_WORK_MEM: Final[LiteralString] = "9MB"
 
 
 @pytest.mark.parametrize(
@@ -1301,7 +1301,9 @@ CLIENT_WORK_MEM: Final[str] = "9MB"
         (("SET work_mem = '11MB'; RESET ALL",), STARTUP_WORK_MEM),
     ],
 )
-def test_only_real_resets_restore_the_startup_options(statements: tuple[str, ...], expected: str, db: Instance) -> None:
+def test_only_real_resets_restore_the_startup_options(
+    statements: tuple[LiteralString, ...], expected: str, db: Instance
+) -> None:
     dsn = f"{db.dsn}&options=-c%20work_mem%3D{STARTUP_WORK_MEM}"
     with psycopg.connect(dsn, autocommit=True) as conn:
         conn.execute(f"SET work_mem = '{CLIENT_WORK_MEM}'")
@@ -1631,7 +1633,7 @@ def test_a_locked_root_survives_the_sweep_even_when_its_pid_looks_dead(private_t
 
 def test_postgres_error_paths_do_not_crash_the_host(db: Instance) -> None:
     # these paths raise through the wasm unwinder; on macOS arm64 the stock wasmer-compiler killed the process here
-    statements = [
+    statements: list[LiteralString] = [
         "CREATE TABLE u (i int PRIMARY KEY)",
         "INSERT INTO u VALUES (1)",
     ]
