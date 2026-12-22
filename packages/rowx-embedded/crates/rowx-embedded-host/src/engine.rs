@@ -9,6 +9,7 @@ use std::thread::{self, JoinHandle};
 
 use oliphaunt_wasix::{ClusterSeed, DatabaseStorage, Oliphaunt, StorageErrorCode};
 
+use crate::cache;
 use crate::error::{HostError, Result};
 use crate::owner;
 use crate::runtime;
@@ -107,9 +108,10 @@ fn open(options: &EngineOptions) -> Result<Oliphaunt> {
             builder = builder.storage(DatabaseStorage::Directory(directory.clone()));
         }
     }
-    builder
-        .open()
-        .map_err(|error| match (&options.storage, error.storage_error()) {
+    // only a memory database without a seed is sure to run initdb
+    let runs_initdb = matches!(options.storage, Storage::Memory) && options.seed.is_none();
+    cache::guarded(runs_initdb, || builder.open()).map_err(|error| {
+        match (&options.storage, error.storage_error()) {
             (Storage::Directory(directory), Some(details))
                 if details.code() == StorageErrorCode::Busy =>
             {
@@ -119,7 +121,8 @@ fn open(options: &EngineOptions) -> Result<Oliphaunt> {
                 }
             }
             _ => HostError::from(error),
-        })
+        }
+    })
 }
 
 // The engine's close stops the backend the way a process exit does: it writes no shutdown checkpoint and leaves the
