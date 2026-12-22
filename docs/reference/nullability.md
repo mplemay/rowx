@@ -43,39 +43,40 @@ With `--scratch` ([Drift gate and scratch](checker.md#drift-gate-and-scratch)) t
    accepts exactly one statement, and step 3 explains only that prepared statement by name. Unsupported types are
    resolved through `pg_type.typsend`.
 2. **Base nullability.** One batched catalog query covers every column that has a table origin.
-   - **NotNull** (`NotNullColumn`) requires `attnotnull`, `relkind IN ('r','p','m')`, and no `NOT VALID` NOT NULL
-     constraint on that column. PostgreSQL 18 sets `attnotnull` for a `NOT VALID` constraint even though NULL rows
-     can still exist (`NotValidatedConstraint`).
-   - A foreign table is `ForeignOrView` (nullable). A view column is resolved by [View columns](#view-columns). A
-     column with no table origin is `Computed` (unknown).
+    - **NotNull** (`NotNullColumn`) requires `attnotnull`, `relkind IN ('r','p','m')`, and no `NOT VALID` NOT NULL
+      constraint on that column. PostgreSQL 18 sets `attnotnull` for a `NOT VALID` constraint even though NULL rows
+      can still exist (`NotValidatedConstraint`).
+    - A foreign table is `ForeignOrView` (nullable). A view column is resolved by [View columns](#view-columns). A
+      column with no table origin is `Computed` (unknown).
 3. **Plan pass.** Skipped when the statement returns 0 columns. No SQL text, from the user or from a view, is ever
    sent in an `EXPLAIN`.
-   - **Domain parameters.** `EXPLAIN … EXECUTE` evaluates its arguments. A statement with a top-level domain
-     parameter is prepared again with each domain typed as its fully unwrapped base type, and only that statement is
-     explained. A `NULL` array, range or composite does not need unwrapping. This is a second Parse, never
-     concatenation. No domain `CHECK` runs.
-   - **Find the server-side name.** One query on `pg_catalog.pg_prepared_statements` matches the statement text and
-     parameter types, with every catalog object qualified. The pick is `ORDER BY name LIMIT 1`. If nothing matches,
-     the plan pass fails as below.
-   - **Explain by name.** One simple-query batch:
-     `SET LOCAL plan_cache_mode = force_generic_plan; EXPLAIN (VERBOSE, COSTS OFF, FORMAT JSON) EXECUTE "<name>"(NULL, …)`.
-     The name is quoted as an identifier. Zero parameters have no parentheses. `plan_cache_mode` is set in this batch,
-     not at connect, so the session's own mode is unchanged afterwards and a custom plan cannot fold `= NULL` and drop
-     an outer join.
-   - The response must be exactly one result set, and its JSON must have a `Plan` key. A prepared `SHOW` or `CALL`
-     fails here.
-   - If the plan pass fails, base results are kept and unknown columns are marked `ExplainFailed`. This is
-     non-fatal.
-   - The plan pass can promote a column to nullable. A computed column that
-     [Set operations](#set-operations) prove NOT NULL is `SetOperation`, and one that
-     [Computed columns](#computed-columns) prove NOT NULL is `ComputedExpr`. A catalog-nullable column is
-     `ScanFilterNotNull` when `refine` sees a simple type or an enum after `base_type` unwraps domains, and
-     `scan_filter_not_null` matches a childless `Seq Scan`, `Index Scan`, or `Index Only Scan` that is the root
-     plan node: the output text equals the plain column or `alias.column`, the origin schema and relation
-     match the scan, and the filter text is exactly `(alias.column IS NOT NULL)`. The alias and the column are
-     plain unquoted lowercase identifiers. `scan_filter_not_null` returns no proof unless that root is the
-     childless scan, so a scan under `Sort` or `Limit` stays `NullableColumn`. A later promotion still forces the
-     column nullable. Overrides still apply last.
+    - **Domain parameters.** `EXPLAIN … EXECUTE` evaluates its arguments. A statement with a top-level domain
+      parameter is prepared again with each domain typed as its fully unwrapped base type, and only that statement is
+      explained. A `NULL` array, range or composite does not need unwrapping. This is a second Parse, never
+      concatenation. No domain `CHECK` runs.
+    - **Find the server-side name.** One query on `pg_catalog.pg_prepared_statements` matches the statement text and
+      parameter types, with every catalog object qualified. The pick is `ORDER BY name LIMIT 1`. If nothing matches,
+      the plan pass fails as below.
+    - **Explain by name.** One simple-query batch:
+      `SET LOCAL plan_cache_mode = force_generic_plan;
+      EXPLAIN (VERBOSE, COSTS OFF, FORMAT JSON) EXECUTE "<name>"(NULL, …)`.
+      The name is quoted as an identifier. Zero parameters have no parentheses. `plan_cache_mode` is set in this
+      batch, not at connect, so the session's own mode is unchanged afterwards and a custom plan cannot fold `= NULL`
+      and drop an outer join.
+    - The response must be exactly one result set, and its JSON must have a `Plan` key. A prepared `SHOW` or `CALL`
+      fails here.
+    - If the plan pass fails, base results are kept and unknown columns are marked `ExplainFailed`. This is
+      non-fatal.
+    - The plan pass can promote a column to nullable. A computed column that
+      [Set operations](#set-operations) prove NOT NULL is `SetOperation`, and one that
+      [Computed columns](#computed-columns) prove NOT NULL is `ComputedExpr`. A catalog-nullable column is
+      `ScanFilterNotNull` when `refine` sees a simple type or an enum after `base_type` unwraps domains, and
+      `scan_filter_not_null` matches a childless `Seq Scan`, `Index Scan`, or `Index Only Scan` that is the root
+      plan node: the output text equals the plain column or `alias.column`, the origin schema and relation
+      match the scan, and the filter text is exactly `(alias.column IS NOT NULL)`. The alias and the column are
+      plain unquoted lowercase identifiers. `scan_filter_not_null` returns no proof unless that root is the
+      childless scan, so a scan under `Sort` or `Limit` stays `NullableColumn`. A later promotion still forces the
+      column nullable. Overrides still apply last.
 4. **Overrides** ([Overrides](#overrides)).
 5. **Defaulting.** An unknown column becomes nullable. A computed column outside the whitelist therefore needs
    `"col!"`.
@@ -88,15 +89,15 @@ Input is the plan JSON and the column count. Output is a promotion for each top-
   columns are each promoted.
 
 - **Join marking.** At a node with `Join Type`, mark the nullable children:
-  - `Full`: both children;
-  - `Left`: the child whose `Parent Relationship` is `Inner`;
-  - `Right`: the child whose `Parent Relationship` is `Outer`;
-  - `Anti`: the child whose `Parent Relationship` is `Inner`;
-  - `Right Anti`: the child whose `Parent Relationship` is `Outer`.
+    - `Full`: both children;
+    - `Left`: the child whose `Parent Relationship` is `Inner`;
+    - `Right`: the child whose `Parent Relationship` is `Outer`;
+    - `Anti`: the child whose `Parent Relationship` is `Inner`;
+    - `Right Anti`: the child whose `Parent Relationship` is `Outer`.
 
-  Semi joins never null-extend. **Anti joins and right anti joins do.** An anti join null-extends the other side's
-  columns: they can still appear in the plan's `Output`, and they are NULL on every output row. A marked subtree
-  stays marked.
+    Semi joins never null-extend. **Anti joins and right anti joins do.** An anti join null-extends the other side's
+    columns: they can still appear in the plan's `Output`, and they are NULL on every output row. A marked subtree
+    stays marked.
 
 - **Descend through every node type**, including Sort, Limit, Aggregate, Hash, Materialize, Gather, Append and
   SubPlans, not only joins at the top.
