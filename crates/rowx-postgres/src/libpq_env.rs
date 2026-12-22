@@ -15,7 +15,8 @@ pub struct Resolved {
     pub warning: Option<&'static str>,
 }
 
-type Env<'a> = &'a dyn Fn(&str) -> Option<String>;
+// an error is a value that cannot be read, which matters only for a variable that is used
+type Env<'a> = &'a dyn Fn(&str) -> Result<Option<String>, Error>;
 
 // the variables that fill an option, with libpq's name for it
 const MAPPED: [(&str, &str); 17] = [
@@ -112,13 +113,14 @@ fn accepts(key: &str, value: &str) -> bool {
 }
 
 fn fill(options: &ConnectOptions, env: Env<'_>) -> Result<ConnectOptions, Error> {
-    let get = |name: &str| env(name).filter(|v| !v.is_empty());
+    let get = |name: &str| env(name).map(|v| v.filter(|v| !v.is_empty()));
     let mut out = options.clone();
     for (name, key) in MAPPED {
-        if !is_unset(options, key) {
+        // `PGSSLMODE` came first in the table, and takes precedence over `PGREQUIRESSL`
+        if !is_unset(options, key) || (key == "requiressl" && out.sslmode.is_some()) {
             continue;
         }
-        let Some(value) = get(name) else {
+        let Some(value) = get(name)? else {
             continue;
         };
         check_value(name, &value)?;
@@ -126,8 +128,7 @@ fn fill(options: &ConnectOptions, env: Env<'_>) -> Result<ConnectOptions, Error>
             return Err(refused(name, "unsupported value"));
         }
         if key == "requiressl" {
-            // `PGSSLMODE` came first in the table, and takes precedence
-            if out.sslmode.is_none() && value.starts_with('1') {
+            if value.starts_with('1') {
                 out.sslmode = Some("require".to_owned());
             }
             continue;
@@ -136,7 +137,10 @@ fn fill(options: &ConnectOptions, env: Env<'_>) -> Result<ConnectOptions, Error>
             .map_err(|_| refused(name, "unsupported value"))?;
     }
     for (name, key, allowed) in LIMITED {
-        let Some(value) = get(name).filter(|_| !has_extra(options, key)) else {
+        if has_extra(options, key) {
+            continue;
+        }
+        let Some(value) = get(name)? else {
             continue;
         };
         if allowed.iter().any(|a| a.eq_ignore_ascii_case(&value)) {
@@ -236,10 +240,10 @@ pub fn resolve(
     let mut out = fill(options, env)?;
     let mut warning = None;
     if out.password.as_deref().is_none_or(str::is_empty) {
-        let path = env("PGPASSFILE")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| pgpass::default_path(env));
+        let path = match env("PGPASSFILE")?.filter(|v| !v.is_empty()) {
+            Some(path) => Some(PathBuf::from(path)),
+            None => pgpass::default_path(env)?,
+        };
         match path.map(|p| pgpass::read(&p)) {
             Some(PassFile::Contents(contents)) => {
                 if let Some(password) = password_for(&out, &contents.0, username)? {
@@ -280,7 +284,7 @@ mod tests {
         let options = ConnectOptions::from_dsn_as_written(dsn)?;
         resolve(
             &options,
-            &|name| vars.get(name).map(ToString::to_string),
+            &|name| Ok(vars.get(name).map(ToString::to_string)),
             &|| Some("osuser".to_owned()),
         )
         .map(|r| r.options)

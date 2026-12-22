@@ -417,3 +417,24 @@ def test_a_value_that_is_not_utf8_is_refused_without_being_carried() -> None:
         ConnectOptions.from_libpq_env("host=h", environ={"PGPASSWORD": "Zq9pw\udcff"})
     assert "Zq9pw" not in repr(caught.value)
     assert caught.value.__context__ is None
+
+
+@pytest.mark.parametrize(
+    ("dsn", "environ"),
+    [
+        ("host=h password=pw", {"PGPASSWORD": "\udcff"}),
+        ("host=h password=pw", {"PGPASSFILE": "\udcff", "HOME": "\udcff", "APPDATA": "\udcff"}),
+        ("host=h", {"PGPASSWORD": "pw", "HOME": "\udcff", "APPDATA": "\udcff"}),
+        ("host=h password=pw", {"PGSSLMODE": "require", "PGREQUIRESSL": "\udcff"}),
+        ("host=h password=pw sslnegotiation=postgres", {"PGSSLNEGOTIATION": "\udcff"}),
+        ("host=h password=pw", {"PGTZ": "\udcff", "PG\udcff": "x"}),
+    ],
+)
+def test_an_unused_value_that_is_not_utf8_is_ignored(dsn: str, environ: dict[str, str]) -> None:
+    expected = "pw"
+    assert ConnectOptions.from_libpq_env(dsn, environ=environ).password == expected
+
+
+def test_a_home_that_is_not_utf8_is_refused_when_the_password_file_is_needed() -> None:
+    with pytest.raises(InterfaceError, match=r"HOME|APPDATA"):
+        ConnectOptions.from_libpq_env("host=h", environ={"HOME": "\udcff", "APPDATA": "\udcff"})

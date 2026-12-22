@@ -369,6 +369,8 @@ pub fn parse_dsn<'py>(py: Python<'py>, dsn: &str) -> PyResult<Bound<'py, PyDict>
 /// `ConnectOptions.from_libpq_env`: the DSN and overrides first, then the variables of `environ` and
 /// the password file for what they left unset. Returns the fields and a warning to raise.
 ///
+/// A `None` in `environ` is a value that is not UTF-8, which is an error only if it is used.
+///
 /// # Errors
 /// `InterfaceError` for bad options, and for a variable rowx cannot honour.
 #[pyfunction]
@@ -378,10 +380,16 @@ pub fn apply_libpq_env<'py>(
     environ: &Bound<'py, PyDict>,
 ) -> PyResult<(Bound<'py, PyDict>, Option<&'static str>)> {
     let options = options_from_py(py, options)?;
-    let environ: HashMap<String, String> = environ.extract()?;
+    let environ: HashMap<String, Option<String>> = environ.extract()?;
+    let read = |name: &str| match environ.get(name) {
+        Some(None) => Err(Error::Interface(format!(
+            "environment variable {name} is not valid UTF-8"
+        ))),
+        found => Ok(found.cloned().flatten()),
+    };
     // the password file is read without the GIL
     let resolved = py
-        .detach(|| options.with_libpq_env(&|name| environ.get(name).cloned()))
+        .detach(|| options.with_libpq_env(&read))
         .map_err(|e| to_py_err(py, &e))?;
     Ok((options_to_dict(py, resolved.options)?, resolved.warning))
 }

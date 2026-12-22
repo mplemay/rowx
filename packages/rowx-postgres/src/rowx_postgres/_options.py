@@ -3,8 +3,6 @@ import warnings
 from dataclasses import dataclass, field, fields, replace
 from typing import TYPE_CHECKING, Final, Literal, Self, override
 
-from rowx_core.errors import InterfaceError
-
 from rowx_postgres._core import (
     apply_libpq_env as apply_libpq_env_impl,
     parse_dsn as parse_dsn_impl,
@@ -45,12 +43,12 @@ class ConnectOptions:
     def from_libpq_env(cls, dsn: str = "", /, *, environ: Mapping[str, str] | None = None, **overrides: object) -> Self:
         options = replace(cls(**parse_dsn_as_written_impl(dsn)), **overrides)
         source = os.environ if environ is None else environ
-        wanted = {name: value for name, value in source.items() if name.startswith("PG") or name in {"HOME", "APPDATA"}}
-        for name, value in wanted.items():
-            # checked here, because the conversion to Rust would raise an error that carries the whole value
-            if any("\ud800" <= char <= "\udfff" for char in value):
-                msg = f"environment variable {name} is not valid UTF-8"
-                raise InterfaceError(msg)
+        # a value that is not UTF-8 goes as `None`: converting it would raise an error that carries the whole value
+        wanted = {
+            name: None if any("\ud800" <= char <= "\udfff" for char in value) else value
+            for name, value in source.items()
+            if name.isascii() and (name.startswith("PG") or name in {"HOME", "APPDATA"})
+        }
         found, warning = apply_libpq_env_impl(options, wanted)
         if warning is not None:
             warnings.warn(warning, UserWarning, stacklevel=2)

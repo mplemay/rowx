@@ -5,6 +5,8 @@ use std::fs::File;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
+use crate::error::Error;
+
 /// What reading the password file gave.
 #[derive(Debug, PartialEq, Eq)]
 pub enum PassFile {
@@ -28,14 +30,19 @@ impl std::fmt::Debug for Contents {
 const UNREADABLE: &str = "the PostgreSQL password file was ignored: it could not be read";
 
 /// `$HOME/.pgpass`, or `%APPDATA%\postgresql\pgpass.conf` on Windows.
-#[must_use]
-pub fn default_path(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
-    let base = |name: &str| env(name).filter(|v| !v.is_empty()).map(PathBuf::from);
-    if cfg!(windows) {
-        base("APPDATA").map(|dir| dir.join("postgresql").join("pgpass.conf"))
+///
+/// # Errors
+/// What `env` gives for a variable it cannot read.
+pub fn default_path(
+    env: &dyn Fn(&str) -> Result<Option<String>, Error>,
+) -> Result<Option<PathBuf>, Error> {
+    let (variable, file) = if cfg!(windows) {
+        ("APPDATA", "postgresql/pgpass.conf")
     } else {
-        base("HOME").map(|dir| dir.join(".pgpass"))
-    }
+        ("HOME", ".pgpass")
+    };
+    let base = env(variable)?.filter(|v| !v.is_empty());
+    Ok(base.map(|dir| PathBuf::from(dir).join(file)))
 }
 
 /// Reads the file, under libpq's rules: a regular file, and on Unix one that only its owner can use.
@@ -214,10 +221,10 @@ mod tests {
     }
 
     #[test]
-    fn the_default_path_comes_from_the_environment_only() {
-        assert_eq!(default_path(&|_| None), None);
-        assert_eq!(default_path(&|_| Some(String::new())), None);
-        let path = default_path(&|name| Some(format!("/{name}")));
+    fn the_default_path_comes_from_the_environment_only() -> Result<(), Error> {
+        assert_eq!(default_path(&|_| Ok(None))?, None);
+        assert_eq!(default_path(&|_| Ok(Some(String::new())))?, None);
+        let path = default_path(&|name| Ok(Some(format!("/{name}"))))?;
         if cfg!(windows) {
             assert_eq!(
                 path,
@@ -226,6 +233,7 @@ mod tests {
         } else {
             assert_eq!(path, Some(PathBuf::from("/HOME/.pgpass")));
         }
+        Ok(())
     }
 
     #[test]
