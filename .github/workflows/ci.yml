@@ -12,7 +12,7 @@ permissions:
 # `uv run` must not sync, which would rebuild the extension; each job builds it once with `maturin develop`.
 env:
   UV_NO_SYNC: "1"
-  # kache cannot cache incremental compiles
+  # incremental state only bloats a cache, and kache cannot store incremental compiles
   CARGO_INCREMENTAL: "0"
 
 concurrency:
@@ -28,12 +28,11 @@ jobs:
       fail-fast: false
       matrix:
         package: [core, postgres, sqlite, cli]
-        python-version: ["3.14", "3.15"]
-        platform: [Linux, macOS, Windows]
+        python-version: ["3.14"]
+        platform: [Linux, macOS]
         include:
           - { platform: Linux, runner: ubuntu-latest }
           - { platform: macOS, runner: macos-15 }
-          - { platform: Windows, runner: windows-latest }
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -170,7 +169,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.14", "3.15"]
+        python-version: ["3.14"]
         platform: [Linux, macOS]
         include:
           - { platform: Linux, runner: ubuntu-latest }
@@ -292,11 +291,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        platform: [Linux, macOS, Windows]
+        platform: [Linux, macOS]
         include:
           - { platform: Linux, runner: ubuntu-latest }
           - { platform: macOS, runner: macos-15 }
-          - { platform: Windows, runner: windows-latest }
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

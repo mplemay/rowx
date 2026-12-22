@@ -1,5 +1,5 @@
 name: Rust
-description: Install the pinned Rust toolchain and cache compiles with kache
+description: Install the pinned Rust toolchain and cache the build
 
 inputs:
   cache-key:
@@ -16,7 +16,17 @@ runs:
       shell: bash
       run: bash scripts/ci-rust-toolchain.sh
 
+    # Windows keeps a cached target directory: kache was slower there, because it leaves the first links of a build
+    # uncached, and caching C would swap MSVC, which release builds use, for clang-cl
+    - name: Cache the target directory
+      if: runner.os == 'Windows'
+      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      with:
+        key: ${{ inputs.cache-key }}
+        save-if: ${{ inputs.save-cache }}
+
     - name: Cache compiles with kache
+      if: runner.os != 'Windows'
       uses: kunobi-ninja/kache-action@66f8e9fa2c4dc1d4e3e1b2018a2cd8161ae41288 # v1
       # a broken cache must not fail the build, which then compiles without it
       continue-on-error: true
@@ -24,9 +34,12 @@ runs:
         version: v2.5.1
         cache-key-prefix: kache-${{ inputs.cache-key }}
         save-cache: ${{ inputs.save-cache }}
+        # beside the workspace, so restored files can be linked instead of copied
         cache-dir: ${{ runner.temp }}/kache
+        # bounds the entries a new Cargo.lock inherits from the previous one; the largest build stores under 4 GiB
+        max-size: 5GiB
         # proc macros, build scripts and test binaries
         cache-executables: "true"
-        # not on Windows, where this would swap MSVC for clang-cl, and release builds use MSVC
-        cache-c-cpp: ${{ runner.os != 'Windows' }}
+        # bundled SQLite and other C sources
+        cache-c-cpp: "true"
         pr-comment: "false"
