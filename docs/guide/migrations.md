@@ -428,7 +428,7 @@ run `rowx migrate run`, or `rowx check --scratch`
 - Without `[tool.rowx.migrate]`, `rowx check` behaves as it did before.
 
 `rowx check --scratch` needs no database to prepare. It treats the URL as a **server** URL, creates `rowx_check_<hex>`,
-runs the migrations in it, checks every query against it, and drops it on every exit path. It needs a role with
+runs the migrations in it, prepares each checked query against it, and drops it on every exit path. It needs a role with
 `CREATEDB`, and it skips the drift gate, since the database is built from the files. Like the gate, it only builds the
 database when at least one query is described, so a tree with no queries doesn't validate the migrations (use
 `rowx database setup` or `rowx migrate run` for that).
