@@ -16,14 +16,14 @@ runs:
       shell: bash
       run: bash scripts/ci-rust-toolchain.sh
 
-    # Windows keeps a cached target directory: kache was slower there, because it leaves the first links of a build
+    # Windows keeps a cached target directory: kache was no faster there, because it leaves the first links of a build
     # uncached, and caching C would swap MSVC, which release builds use, for clang-cl
     - name: Cache the target directory
       if: runner.os == 'Windows'
       uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       with:
         key: ${{ inputs.cache-key }}
-        save-if: ${{ inputs.save-cache }}
+        save-if: ${{ inputs.save-cache == 'true' && github.ref == 'refs/heads/main' }}
 
     - name: Cache compiles with kache
       if: runner.os != 'Windows'
@@ -33,7 +33,7 @@ runs:
       with:
         version: v2.5.1
         cache-key-prefix: kache-${{ inputs.cache-key }}
-        save-cache: ${{ inputs.save-cache }}
+        save-cache: ${{ inputs.save-cache == 'true' && github.ref == 'refs/heads/main' }}
         # beside the workspace, so restored files can be linked instead of copied
         cache-dir: ${{ runner.temp }}/kache
         # bounds the entries a new Cargo.lock inherits from the previous one; the largest build stores under 4 GiB
