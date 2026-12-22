@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING, Final
 if TYPE_CHECKING:
     from pathlib import Path
 
-
 PYPROJECT: Final[str] = "pyproject.toml"
 DEFAULT_INCLUDE: Final[tuple[str, ...]] = (".",)
 DEFAULT_DATABASE_URL_ENV: Final[str] = "DATABASE_URL"
@@ -33,6 +32,7 @@ KEYS: Final[tuple[str, ...]] = (
     "terminal",
     "respect-ignore-files",
     "force-exclude",
+    "resolution_roots",
 )
 MIGRATE_KEYS: Final[tuple[str, ...]] = (
     "dir",
@@ -81,6 +81,8 @@ class Config:
     error_on_warning: bool = True
     respect_ignore_files: bool = True
     force_exclude: bool = False
+    # canonical directories searched for imported row types, after the project's own roots; never queried
+    resolution_roots: tuple[Path, ...] = ()
 
     @property
     def all_excludes(self) -> tuple[str, ...]:
@@ -164,7 +166,31 @@ def _load(path: Path) -> Config:
         error_on_warning=_terminal(path, table.get("terminal", {})),
         respect_ignore_files=_bool_default(path, table, "respect-ignore-files", default=True),
         force_exclude=_bool_default(path, table, "force-exclude", default=False),
+        resolution_roots=_resolution_roots(path, table),
     )
+
+
+def _resolution_roots(path: Path, table: dict[str, object]) -> tuple[Path, ...]:
+    roots: dict[Path, str] = {}
+    for entry in _strings(path, table, "resolution_roots", ()):
+        if not entry:
+            msg = f"{path}: resolution_roots entries must be non-empty strings"
+            raise ConfigError(msg)
+        try:
+            root = (path.parent / entry).resolve(strict=True)
+            # listing it is what proves it is a directory that can be read
+            with os.scandir(root):
+                pass
+        except (OSError, ValueError) as error:
+            reason = error.strerror if isinstance(error, OSError) else str(error)
+            msg = f"{path}: resolution_roots entry {entry!r} is not a readable directory: {reason}"
+            raise ConfigError(msg) from None
+        # `samefile` also catches two spellings of one directory on a case-insensitive filesystem
+        if (other := next((prior for found, prior in roots.items() if found.samefile(root)), None)) is not None:
+            msg = f"{path}: resolution_roots entries {other!r} and {entry!r} are the same directory"
+            raise ConfigError(msg)
+        roots[root] = entry
+    return tuple(roots)
 
 
 def database_url(config: Config, url: str | None) -> str:

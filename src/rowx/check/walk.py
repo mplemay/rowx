@@ -164,6 +164,8 @@ class _Discovery:
         self.found: set[Path] = set()
         self.specs: dict[Path, GitIgnoreSpec | None] = {}
         self.bypass_dir: Path | None = None
+        # resolution roots that the current include entry only reaches by containing them
+        self.reserved: tuple[Path, ...] = ()
 
     def ignored(self, path: Path, anchor: Path, *, is_dir: bool) -> bool:
         base = self.root if path.is_relative_to(self.root) else anchor
@@ -237,6 +239,10 @@ class _Discovery:
                     found.append(path)
         return found
 
+    def add(self, path: Path) -> None:
+        if not (self.reserved and any(path.resolve().is_relative_to(root) for root in self.reserved)):
+            self.found.add(path)
+
     def visit(self, target: Path, *, bypass: bool, explicit: bool) -> None:
         if not target.exists():
             msg = f"path does not exist: {target}"
@@ -271,7 +277,7 @@ class _Discovery:
             return
         if target.is_file():
             if target.suffix == SOURCE_SUFFIX:
-                self.found.add(target)
+                self.add(target)
         elif not target.is_symlink():
             self.bypass_dir = target if bypass else None
             self.walk(target, anchor)
@@ -294,7 +300,7 @@ class _Discovery:
             for name in filenames:
                 path = here / name
                 if name.endswith(SOURCE_SUFFIX) and not self.excluded(path, anchor, is_dir=False):
-                    self.found.add(path)
+                    self.add(path)
 
 
 def discover_files(config: Config, cwd: Path, paths: list[Path] | None = None, *, use_git: bool = True) -> list[Path]:
@@ -315,6 +321,8 @@ def discover_files(config: Config, cwd: Path, paths: list[Path] | None = None, *
     else:
         for entry in config.include:
             normalized = _normalize(entry)
+            named = (discovery.root / literal_prefix(entry)).resolve()
+            discovery.reserved = tuple(root for root in config.resolution_roots if not named.is_relative_to(root))
             if not any(char in entry for char in "*?[\\"):
                 target = discovery.root / normalized if normalized else discovery.root
                 # Check the original path before removing '..', which could hide

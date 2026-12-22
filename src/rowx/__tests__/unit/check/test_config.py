@@ -1,3 +1,4 @@
+import re
 from pathlib import Path
 
 import pytest
@@ -224,4 +225,64 @@ def test_migrate_bad_values(tmp_path: Path, body: str, message: str) -> None:
 def test_migrate_must_be_a_table(tmp_path: Path) -> None:
     write(tmp_path / "pyproject.toml", "[tool.rowx]\nmigrate = 1\n")
     with pytest.raises(ConfigError, match=r"\[tool.rowx.migrate\] must be a table"):
+        load_config(tmp_path)
+
+
+def test_resolution_roots_default_to_none(tmp_path: Path) -> None:
+    write(tmp_path / "pyproject.toml", "[tool.rowx]\n")
+    assert load_config(tmp_path).resolution_roots == ()
+
+
+def test_resolution_roots_are_canonical_and_ordered(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    (project / "vendor").mkdir(parents=True)
+    (tmp_path / "shared").mkdir()
+    shared = (tmp_path / "shared").as_posix()
+    write(project / "pyproject.toml", f'[tool.rowx]\nresolution_roots = ["{shared}", "vendor/../vendor"]\n')
+    nested = project / "a"
+    nested.mkdir()
+    # relative entries are relative to the pyproject file, not to where the command runs
+    assert load_config(nested).resolution_roots == ((tmp_path / "shared").resolve(), (project / "vendor").resolve())
+
+
+@pytest.mark.parametrize(
+    ("value", "message"),
+    [
+        ('"vendor"', "must be a list of strings"),
+        ("[1]", "must be a list of strings"),
+        ('[""]', "must be non-empty strings"),
+        ('["missing"]', "'missing' is not a readable directory"),
+        ('["file.py"]', "'file.py' is not a readable directory"),
+        ('["a\\u0000b"]', "is not a readable directory"),
+        ('["vendor", "./vendor"]', "'vendor' and './vendor' are the same directory"),
+    ],
+)
+def test_resolution_roots_rejects(tmp_path: Path, value: str, message: str) -> None:
+    (tmp_path / "vendor").mkdir()
+    write(tmp_path / "file.py", "")
+    write(tmp_path / "pyproject.toml", f"[tool.rowx]\nresolution_roots = {value}\n")
+    with pytest.raises(ConfigError, match=re.escape(message)):
+        load_config(tmp_path)
+
+
+def test_resolution_roots_rejects_an_unreadable_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (tmp_path / "vendor").mkdir()
+    write(tmp_path / "pyproject.toml", '[tool.rowx]\nresolution_roots = ["vendor"]\n')
+
+    def deny(_path: object) -> None:
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr("rowx.check.config.os.scandir", deny)
+    with pytest.raises(ConfigError, match="not a readable directory: Permission denied"):
+        load_config(tmp_path)
+
+
+def test_resolution_roots_rejects_two_links_to_one_directory(tmp_path: Path) -> None:
+    (tmp_path / "vendor").mkdir()
+    try:
+        (tmp_path / "link").symlink_to(tmp_path / "vendor", target_is_directory=True)
+    except OSError:
+        pytest.skip("creating a symlink needs a permission this user doesn't have")
+    write(tmp_path / "pyproject.toml", '[tool.rowx]\nresolution_roots = ["vendor", "link"]\n')
+    with pytest.raises(ConfigError, match="are the same directory"):
         load_config(tmp_path)

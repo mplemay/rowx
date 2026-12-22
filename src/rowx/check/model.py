@@ -31,6 +31,7 @@ type Rule = Literal[
     "coverage-unchecked",
     "invalid-ignore-comment",
     "unused-ignore-comment",
+    "source-shadow",
 ]
 type QueryKind = Literal["query", "query_unchecked"]
 # "value": the class used as a value; "attribute": an attribute access other than a direct call (including any dunder
