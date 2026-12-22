@@ -1,15 +1,19 @@
 from collections import defaultdict
 from dataclasses import dataclass
+from functools import partial
 from hashlib import sha384
+from importlib.resources.abc import Traversable
 from itertools import pairwise
+from pathlib import Path
 from stat import S_ISREG
 from typing import TYPE_CHECKING, Final, Literal
 
 from rowx_core.errors import MigrationSourceError
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from datetime import datetime, timedelta
-    from pathlib import Path
+    from os import PathLike
 
 
 type MigrationKind = Literal["simple", "reversible"]
@@ -122,6 +126,39 @@ def _paths(directory: Path) -> list[Path]:
         if regular:
             found.append(path)
     return found
+
+
+def read_resources(directory: Traversable) -> list[tuple[str, str, bytes]]:
+    # (file name, path to report, contents) of the `.sql` files directly in `directory`, read in place so that a
+    # zipped package needs no extraction; the path of a zip member is the archive's path followed by the member's
+    try:
+        if not directory.is_dir():
+            msg = f"cannot read migration directory {directory}: not a directory"
+            raise _error(msg, Path(str(directory)))
+        children = [child for child in directory.iterdir() if child.name.endswith(".sql")]
+    except OSError as error:
+        msg = f"cannot read migration directory {directory}: {error}"
+        raise _error(msg, Path(str(directory))) from error
+    files: list[tuple[str, str, bytes]] = []
+    for child in sorted(children, key=lambda child: child.name):
+        try:
+            if child.is_file():
+                files.append((child.name, str(child), child.read_bytes()))
+        except OSError as error:
+            msg = f"cannot read migration file {child}: {error}"
+            raise _error(msg, Path(str(child))) from error
+    return files
+
+
+def migration_source(
+    path: str | PathLike[str] | Traversable,
+) -> tuple[Path, Path | Callable[[], list[tuple[str, str, bytes]]]]:
+    # the absolute path a migrator reports, and what its compiled half loads the files from. A `Path` is itself
+    # `Traversable`, so it is read as a directory, as is anything that is not `Traversable`
+    if isinstance(path, Traversable) and not isinstance(path, Path):
+        return Path(str(path)).absolute(), partial(read_resources, path)
+    # resolved against the cwd now, so a later chdir doesn't change what `path` names
+    return Path(path).absolute(), Path(path)
 
 
 def _paired(entries: list[_File]) -> tuple[_File, _File | None]:

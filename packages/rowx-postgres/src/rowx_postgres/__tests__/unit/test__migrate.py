@@ -1,16 +1,105 @@
 import dataclasses
 import hashlib
+import sys
+import zipfile
 from datetime import UTC, datetime, timedelta
+from importlib.resources import files
 from pathlib import Path
+from typing import TYPE_CHECKING, Final
 
 import pytest
 from rowx_core.errors import MigrationSourceError
 from rowx_postgres import Migration, MigrationResult, MigrationStatus, Migrator
 from rowx_postgres._migrate import status_from
 
+if TYPE_CHECKING:
+    from importlib.resources.abc import Traversable
+
 
 def write(directory: Path, name: str, text: str = "select 1;") -> None:
     (directory / name).write_text(text, encoding="utf-8")
+
+
+SOURCES: Final[dict[str, bytes]] = {
+    "1_users.up.sql": b"\xef\xbb\xbfcreate table users ();\r\n",
+    "1_users.down.sql": b"drop table users;",
+    "2_index.sql": b"-- no-transaction\ncreate index concurrently i on users (id);",
+    "notes.txt": b"ignored",
+}
+
+
+def both_sources(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, contents: dict[str, bytes]
+) -> tuple[Path, Traversable]:
+    # the same files as a directory and as the data of a zip-imported package
+    directory = tmp_path / "plain"
+    directory.mkdir()
+    package = f"zipped_{tmp_path.name}"
+    with zipfile.ZipFile(tmp_path / "app.zip", "w") as archive:
+        archive.writestr(f"{package}/__init__.py", "")
+        for name, data in contents.items():
+            (directory / name).write_bytes(data)
+            archive.writestr(f"{package}/migrations/{name}", data)
+    monkeypatch.syspath_prepend(str(tmp_path / "app.zip"))
+    resource = files(package) / "migrations"
+    monkeypatch.delitem(sys.modules, package)
+    return directory, resource
+
+
+def test_a_zipped_package_resolves_like_a_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    directory, resource = both_sources(tmp_path, monkeypatch, SOURCES)
+    plain, packaged = Migrator(directory), Migrator(resource)
+
+    inside = tmp_path / "app.zip" / f"zipped_{tmp_path.name}" / "migrations"
+    assert packaged.path == inside
+    assert packaged.migrations == tuple(
+        dataclasses.replace(
+            m, path=inside / m.path.name, down_path=None if m.down_path is None else inside / m.down_path.name
+        )
+        for m in plain.migrations
+    )
+    assert [(m.version, m.kind, m.no_transaction) for m in packaged.migrations] == [
+        (1, "reversible", False),
+        (2, "simple", True),
+    ]
+    assert packaged.migrations[0].checksum == hashlib.sha384(SOURCES["1_users.up.sql"]).digest()
+
+
+@pytest.mark.parametrize(
+    "contents",
+    [
+        {"oops.sql": b""},
+        {"1_a.sql": b"\xff"},
+        {"1_a.sql": b"", "001_b.sql": b""},
+        {"1_a.sql": b"", "1_a.up.sql": b""},
+        {"3_a.up.sql": b""},
+        {"3_a.down.sql": b""},
+    ],
+)
+def test_a_zipped_package_reports_the_errors_a_directory_does(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, contents: dict[str, bytes]
+) -> None:
+    directory, resource = both_sources(tmp_path, monkeypatch, contents)
+
+    with pytest.raises(MigrationSourceError) as plain:
+        Migrator(directory)
+    with pytest.raises(MigrationSourceError) as packaged:
+        Migrator(resource)
+
+    assert str(packaged.value) == str(plain.value).replace(str(directory), str(resource).rstrip("/"))
+    assert plain.value.path is not None
+    assert packaged.value.path == Path(str(resource)) / plain.value.path.name
+    assert packaged.value.version == plain.value.version
+
+
+def test_a_missing_package_resource_is_a_source_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _, resource = both_sources(tmp_path, monkeypatch, {})
+
+    with pytest.raises(MigrationSourceError, match="cannot read migration directory"):
+        Migrator(resource / "absent")
+    # a bad name is reported before the resources are read
+    with pytest.raises(ValueError, match="identifier"):
+        Migrator(resource / "absent", table="1abc")
 
 
 def test_resolves_files_without_a_database(tmp_path: Path) -> None:
