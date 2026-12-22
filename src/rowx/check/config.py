@@ -81,7 +81,8 @@ class Config:
     error_on_warning: bool = True
     respect_ignore_files: bool = True
     force_exclude: bool = False
-    # canonical directories searched for imported row types, after the project's own roots; never queried
+    # searched for imported row types after the project's own roots. Only the shape is checked on load, because commands
+    # that never resolve a row, or that read a snapshot, must not fail for a directory that isn't there
     resolution_roots: tuple[Path, ...] = ()
 
     @property
@@ -171,26 +172,36 @@ def _load(path: Path) -> Config:
 
 
 def _resolution_roots(path: Path, table: dict[str, object]) -> tuple[Path, ...]:
-    roots: dict[Path, str] = {}
-    for entry in _strings(path, table, "resolution_roots", ()):
-        if not entry:
-            msg = f"{path}: resolution_roots entries must be non-empty strings"
-            raise ConfigError(msg)
+    entries = _strings(path, table, "resolution_roots", ())
+    if not all(entries):
+        msg = f"{path}: resolution_roots entries must be non-empty strings"
+        raise ConfigError(msg)
+    return tuple(path.parent / entry for entry in entries)
+
+
+# raises OSError or ValueError for anything but a directory that can be read
+def canonical_root(root: Path) -> Path:
+    resolved = root.resolve(strict=True)
+    # listing it is what proves it is a directory that can be read
+    with os.scandir(resolved):
+        pass
+    return resolved
+
+
+def require_resolution_roots(config: Config) -> None:
+    found: list[Path] = []
+    for root in config.resolution_roots:
         try:
-            root = (path.parent / entry).resolve(strict=True)
-            # listing it is what proves it is a directory that can be read
-            with os.scandir(root):
-                pass
+            resolved = canonical_root(root)
         except (OSError, ValueError) as error:
             reason = error.strerror if isinstance(error, OSError) else str(error)
-            msg = f"{path}: resolution_roots entry {entry!r} is not a readable directory: {reason}"
+            msg = f"{config.source}: resolution_roots entry {root.as_posix()!r} is not a readable directory: {reason}"
             raise ConfigError(msg) from None
         # `samefile` also catches two spellings of one directory on a case-insensitive filesystem
-        if (other := next((prior for found, prior in roots.items() if found.samefile(root)), None)) is not None:
-            msg = f"{path}: resolution_roots entries {other!r} and {entry!r} are the same directory"
+        if any(prior.samefile(resolved) for prior in found):
+            msg = f"{config.source}: resolution_roots lists the directory {resolved.as_posix()!r} more than once"
             raise ConfigError(msg)
-        roots[root] = entry
-    return tuple(roots)
+        found.append(resolved)
 
 
 def database_url(config: Config, url: str | None) -> str:

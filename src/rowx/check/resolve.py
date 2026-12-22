@@ -1,5 +1,6 @@
 import ast
 import builtins
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from io import BytesIO
 from pathlib import Path
@@ -8,6 +9,7 @@ from tokenize import detect_encoding
 from typing import TYPE_CHECKING, Final, Literal
 
 from rowx._backend import backend_for
+from rowx.check.config import canonical_root
 from rowx.check.model import Diagnostic, QueryCall, Rule, Span
 from rowx.check.walk import literal_prefix
 
@@ -758,13 +760,22 @@ class _Shadow:
     hidden: tuple[Path, ...]
 
 
+# `rowx check` has already refused an unusable root; a snapshot may lack one, and then its imports don't resolve
+def _usable_roots(roots: tuple[Path, ...]) -> Iterable[Path]:
+    for root in roots:
+        with suppress(OSError, ValueError):
+            yield canonical_root(root)
+
+
 # user code is parsed, never imported or executed, and `sys.path` is never read
 class ModuleGraph:
     def __init__(self, boundary: Path | None = None, resolution_roots: tuple[Path, ...] = ()) -> None:
         self._modules: dict[Path, _Module | None] = {}
         self._boundary = boundary
         # canonical directories; a boundary keeps a run inside its snapshot, resolution roots included
-        self._extra = tuple(root for root in resolution_roots if boundary is None or root.is_relative_to(boundary))
+        self._extra = tuple(
+            root for root in _usable_roots(resolution_roots) if boundary is None or root.is_relative_to(boundary)
+        )
         self._extra_modules: dict[tuple[Path, tuple[str, ...]], _Module] = {}
 
     def load(self, path: Path) -> _Module | None:

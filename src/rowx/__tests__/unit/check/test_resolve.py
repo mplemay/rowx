@@ -366,28 +366,63 @@ def test_a_boundary_keeps_resolution_roots_inside_it(tmp_path: Path) -> None:
     assert failure(resolution) == "`acme.User` is defined outside the project"
 
 
-def test_resolution_roots_are_not_discovered(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("include", "reported"),
+    [
+        ('["."]', ["vendor/queries.py"]),
+        ('["app.py"]', []),
+        ('["app.py", "vendor"]', ["vendor/queries.py"]),
+    ],
+)
+def test_a_resolution_root_never_adds_files_to_check(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    include: str,
+    reported: list[str],
+) -> None:
+    broken = 'from rowx import query_unchecked\nquery_unchecked[Missing](t"x")\n'
     tree(
         tmp_path,
         {
-            "pyproject.toml": f'[tool.rowx]\nresolution_roots = ["vendor", "{SITE_PACKAGES}"]\n',
-            "app.py": "",
-            "vendor/acme.py": "",
-            f"{SITE_PACKAGES}/dependency.py": "",
+            "app.py": 'from rowx import query_unchecked\nfrom acme import User\nquery_unchecked[User](t"x")\n',
+            f"{SITE_PACKAGES}/acme/__init__.py": row(),
+            f"{SITE_PACKAGES}/acme/queries.py": broken,
+            "vendor/queries.py": broken,
         },
     )
-    root = tmp_path.resolve()
-    config = load_config(tmp_path)
-    assert discover_files(config, tmp_path, use_git=False) == [root / "app.py"]
-    # naming the root, or something inside it, still queries it
-    named = Config(root=root, include=(".", "vendor/**/*.py"), resolution_roots=config.resolution_roots)
-    assert discover_files(named, tmp_path, use_git=False) == [root / "app.py", root / "vendor" / "acme.py"]
-    assert discover_files(config, tmp_path, [root / "vendor"], use_git=False) == [root / "vendor" / "acme.py"]
+    monkeypatch.chdir(tmp_path)
+    without = f"[tool.rowx]\ninclude = {include}\n"
+    (tmp_path / "pyproject.toml").write_text(without, encoding="utf-8")
+    selected = discover_files(load_config(tmp_path), tmp_path, use_git=False)
+    (tmp_path / "pyproject.toml").write_text(
+        f'{without}resolution_roots = ["{SITE_PACKAGES}", "vendor"]\n', encoding="utf-8"
+    )
+    assert discover_files(load_config(tmp_path), tmp_path, use_git=False) == selected
+    assert main(["check"]) == (1 if reported else 0)
+    out = capsys.readouterr().out
+    assert "acme/queries.py" not in out
+    # `vendor` is a root inside what `include` selects, and is checked just the same
+    assert [path for path in ("vendor/queries.py",) if f"--> {path}" in out] == reported
+    # the row type that `app.py` takes from the root resolved
+    assert "--> app.py" not in out
 
 
-def test_a_root_holding_the_project_hides_nothing(tmp_path: Path) -> None:
-    tree(tmp_path, {"pyproject.toml": '[tool.rowx]\nresolution_roots = ["."]\n', "app.py": ""})
-    assert discover_files(load_config(tmp_path), tmp_path, use_git=False) == [tmp_path.resolve() / "app.py"]
+@pytest.mark.parametrize("entry", ["missing", SITE_PACKAGES])
+def test_check_refuses_a_resolution_root_that_is_not_there(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], entry: str
+) -> None:
+    tree(tmp_path, {"pyproject.toml": f'[tool.rowx]\nresolution_roots = ["{entry}"]\n'})
+    monkeypatch.chdir(tmp_path)
+    assert main(["check"]) == 2
+    error = capsys.readouterr().err
+    assert f"{entry}' is not a readable directory" in error
+    assert "internal error" not in error
+
+
+def test_an_unusable_resolution_root_is_skipped_by_resolution(tmp_path: Path) -> None:
+    resolution = resolve(tmp_path, "from acme import User", roots=("missing",))
+    assert failure(resolution) == "`acme.User` is defined outside the project"
 
 
 @pytest.mark.parametrize(

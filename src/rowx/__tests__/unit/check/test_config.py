@@ -11,6 +11,7 @@ from rowx.check.config import (
     find_pyproject,
     load_config,
     parse_duration,
+    require_resolution_roots,
 )
 
 
@@ -233,16 +234,18 @@ def test_resolution_roots_default_to_none(tmp_path: Path) -> None:
     assert load_config(tmp_path).resolution_roots == ()
 
 
-def test_resolution_roots_are_canonical_and_ordered(tmp_path: Path) -> None:
+def test_resolution_roots_are_relative_to_the_pyproject_and_ordered(tmp_path: Path) -> None:
     project = tmp_path / "project"
     (project / "vendor").mkdir(parents=True)
     (tmp_path / "shared").mkdir()
     shared = (tmp_path / "shared").as_posix()
-    write(project / "pyproject.toml", f'[tool.rowx]\nresolution_roots = ["{shared}", "vendor/../vendor"]\n')
+    write(project / "pyproject.toml", f'[tool.rowx]\nresolution_roots = ["{shared}", "vendor"]\n')
     nested = project / "a"
     nested.mkdir()
-    # relative entries are relative to the pyproject file, not to where the command runs
-    assert load_config(nested).resolution_roots == ((tmp_path / "shared").resolve(), (project / "vendor").resolve())
+    # relative to the pyproject file, not to where the command runs
+    config = load_config(nested)
+    assert config.resolution_roots == (tmp_path / "shared", project.resolve() / "vendor")
+    require_resolution_roots(config)
 
 
 @pytest.mark.parametrize(
@@ -251,30 +254,45 @@ def test_resolution_roots_are_canonical_and_ordered(tmp_path: Path) -> None:
         ('"vendor"', "must be a list of strings"),
         ("[1]", "must be a list of strings"),
         ('[""]', "must be non-empty strings"),
-        ('["missing"]', "'missing' is not a readable directory"),
-        ('["file.py"]', "'file.py' is not a readable directory"),
-        ('["a\\u0000b"]', "is not a readable directory"),
-        ('["vendor", "./vendor"]', "'vendor' and './vendor' are the same directory"),
     ],
 )
-def test_resolution_roots_rejects(tmp_path: Path, value: str, message: str) -> None:
+def test_resolution_roots_shape_is_checked_on_load(tmp_path: Path, value: str, message: str) -> None:
+    write(tmp_path / "pyproject.toml", f"[tool.rowx]\nresolution_roots = {value}\n")
+    with pytest.raises(ConfigError, match=message):
+        load_config(tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("value", "message"),
+    [
+        ('["missing"]', "missing' is not a readable directory"),
+        ('[".venv/lib/python3.14/site-packages"]', "site-packages' is not a readable directory"),
+        ('["file.py"]', "file.py' is not a readable directory"),
+        ('["a\\u0000b"]', "is not a readable directory"),
+        ('["vendor", "./vendor"]', "more than once"),
+        ('["vendor", "vendor/../vendor"]', "more than once"),
+    ],
+)
+def test_resolution_roots_directories_are_checked_only_when_required(tmp_path: Path, value: str, message: str) -> None:
     (tmp_path / "vendor").mkdir()
     write(tmp_path / "file.py", "")
     write(tmp_path / "pyproject.toml", f"[tool.rowx]\nresolution_roots = {value}\n")
+    config = load_config(tmp_path)
     with pytest.raises(ConfigError, match=re.escape(message)):
-        load_config(tmp_path)
+        require_resolution_roots(config)
 
 
 def test_resolution_roots_rejects_an_unreadable_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     (tmp_path / "vendor").mkdir()
     write(tmp_path / "pyproject.toml", '[tool.rowx]\nresolution_roots = ["vendor"]\n')
+    config = load_config(tmp_path)
 
     def deny(_path: object) -> None:
         raise PermissionError(13, "Permission denied")
 
     monkeypatch.setattr("rowx.check.config.os.scandir", deny)
     with pytest.raises(ConfigError, match="not a readable directory: Permission denied"):
-        load_config(tmp_path)
+        require_resolution_roots(config)
 
 
 def test_resolution_roots_rejects_two_links_to_one_directory(tmp_path: Path) -> None:
@@ -284,5 +302,6 @@ def test_resolution_roots_rejects_two_links_to_one_directory(tmp_path: Path) -> 
     except OSError:
         pytest.skip("creating a symlink needs a permission this user doesn't have")
     write(tmp_path / "pyproject.toml", '[tool.rowx]\nresolution_roots = ["vendor", "link"]\n')
-    with pytest.raises(ConfigError, match="are the same directory"):
-        load_config(tmp_path)
+    config = load_config(tmp_path)
+    with pytest.raises(ConfigError, match="more than once"):
+        require_resolution_roots(config)

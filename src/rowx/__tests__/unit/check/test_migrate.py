@@ -100,3 +100,18 @@ def test_an_in_memory_url_is_refused_by_migrate_before_any_backend_service_is_bu
     assert capsys.readouterr().err == (
         "error: an in-memory database is gone when the command exits; use a file database URL\n"
     )
+
+
+# an image that migrates a database has no virtual environment to resolve rows from
+def test_migrate_run_does_not_need_the_resolution_roots(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.rowx]\nresolution_roots = [".venv/lib/python3.14/site-packages"]\n', encoding="utf-8"
+    )
+    (tmp_path / "migrations").mkdir()
+    (tmp_path / "migrations" / "1_init.sql").write_text("CREATE TABLE t (x int)", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    assert main(["database", "create", "--database-url", "sqlite:///app.db"]) == 0
+    assert main(["migrate", "run", "--database-url", "sqlite:///app.db"]) == 0
+    assert "Applied 1" in capsys.readouterr().out

@@ -392,3 +392,51 @@ def test_embedded_compat_reports_a_failing_migration_like_a_server_and_leaves_no
     assert "the migrations failed on the scratch database" in result.stderr
     assert "rxe-" not in result.stdout + result.stderr
     assert "compatible checked subset" not in result.stdout
+
+
+SITE_PACKAGES = ".venv/lib/python3.14/site-packages"
+USER = "from dataclasses import dataclass\n@dataclass\nclass User:\n    x: int\n"
+USER_QUERY = "from rowx import query\nfrom acme import User\nquery[User](t'SELECT x FROM t')\n"
+
+
+def rooted_revision(root: Path, roots: tuple[str, ...], source: str, modules: tuple[str, ...]) -> str:
+    git(root, "init", "-q")
+    listed = ", ".join(f'"{entry}"' for entry in roots)
+    (root / "pyproject.toml").write_text(
+        f"[tool.rowx]\nresolution_roots = [{listed}]\n[tool.rowx.migrate]\n", encoding="utf-8"
+    )
+    (root / ".gitignore").write_text(".venv/\n", encoding="utf-8")
+    (root / "migrations").mkdir()
+    for module in modules:
+        (root / module).parent.mkdir(parents=True, exist_ok=True)
+        (root / module).write_text(USER, encoding="utf-8")
+    return commit(root, source, "CREATE TABLE t (x int NOT NULL)")
+
+
+@embedded_only
+@pytest.mark.parametrize(
+    ("source", "status", "verdict"),
+    [
+        ("from rowx import query\nquery[int](t'SELECT x FROM t')\n", 0, "compatible checked subset"),
+        (USER_QUERY, 2, "incomplete: own-schema checks did not establish complete coverage"),
+    ],
+)
+def test_an_untracked_resolution_root_is_absent_from_a_revision(
+    tmp_path: Path, source: str, status: int, verdict: str
+) -> None:
+    # the root exists in the working tree, which a revision is not read from
+    revision = rooted_revision(tmp_path, (SITE_PACKAGES,), source, (f"{SITE_PACKAGES}/acme.py",))
+    result = run_compat(tmp_path, revision, revision, "embedded://")
+    assert result.returncode == status, result.stdout + result.stderr
+    assert verdict in result.stdout
+    assert ("`acme.User` is defined outside the project" in result.stdout) == (status == 2)
+    assert "loading revision" not in result.stderr
+
+
+@embedded_only
+def test_a_shadowed_source_does_not_count_against_compatibility(tmp_path: Path) -> None:
+    revision = rooted_revision(tmp_path, ("one", "two"), USER_QUERY, ("one/acme.py", "two/acme.py"))
+    result = run_compat(tmp_path, revision, revision, "embedded://")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "compatible checked subset" in result.stdout
+    assert "source-shadow" not in result.stdout
