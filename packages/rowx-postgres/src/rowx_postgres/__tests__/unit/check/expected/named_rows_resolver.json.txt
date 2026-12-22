@@ -9,7 +9,7 @@
     "end_line": 71,
     "end_col": 12,
     "notes": [
-      "field defined at <root>/queries.py:25:5"
+      "field defined at queries.py:25:5"
     ],
     "help": "import `datetime` at runtime",
     "sqlstate": null,
@@ -27,8 +27,8 @@
     "end_line": 72,
     "end_col": 14,
     "notes": [
-      "alias defined at <root>/queries.py:28:1",
-      "field defined at <root>/queries.py:32:5"
+      "alias defined at queries.py:28:1",
+      "field defined at queries.py:32:5"
     ],
     "help": "import `datetime` at runtime",
     "sqlstate": null,
