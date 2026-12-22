@@ -44,6 +44,30 @@ TABLES: Final[dict[str, tuple[tuple[str, ColType], ...]]] = {
     "v_posts": (("id", "int"), ("user_id", "int"), ("title", "text")),
     "v_orders": (("id", "int"), ("user_id", "int"), ("amount", "num"), ("note", "text")),
 }
+# nullable numbers, a view whose condition filters one of them, and a partition that alone forbids NULL
+FUZZ_TABLES: Final[tuple[str, ...]] = (
+    "CREATE TABLE IF NOT EXISTS nums (id integer PRIMARY KEY, n integer, m numeric, s text)",
+    (
+        "INSERT INTO nums VALUES (1, 1, 1.5, 'a'), (2, NULL, 2, NULL), (3, 3, NULL, 'b'), (4, NULL, NULL, 'a') "
+        "ON CONFLICT DO NOTHING"
+    ),
+    "CREATE OR REPLACE VIEW v_nums AS SELECT id, n, m, s FROM nums WHERE n IS NOT NULL",
+    "CREATE TABLE IF NOT EXISTS parted (k integer NOT NULL, e text) PARTITION BY LIST (k)",
+    "CREATE TABLE IF NOT EXISTS parted_1 PARTITION OF parted FOR VALUES IN (1)",
+    "CREATE TABLE IF NOT EXISTS parted_2 PARTITION OF parted FOR VALUES IN (2)",
+    "ALTER TABLE parted_1 ALTER e SET NOT NULL",
+    "TRUNCATE parted",
+    "INSERT INTO parted VALUES (1, 'x'), (2, NULL)",
+)
+NARROW_SOURCES: Final[dict[str, tuple[tuple[str, ColType], ...]]] = {
+    "nums": (("id", "int"), ("n", "int"), ("m", "num"), ("s", "text")),
+    "v_nums": (("id", "int"), ("n", "int"), ("m", "num"), ("s", "text")),
+    "users": (("id", "int"), ("name", "text"), ("email", "text")),
+    "orders": (("id", "int"), ("user_id", "int"), ("amount", "num"), ("note", "text")),
+    "parted": (("k", "int"), ("e", "text")),
+}
+# their first two columns are both integers, so swapping the names keeps every statement valid
+SWAPPABLE: Final[tuple[str, ...]] = ("nums", "v_nums", "orders")
 JOIN_KINDS: Final[tuple[str, ...]] = ("INNER JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN")
 LATERAL_KINDS: Final[tuple[str, ...]] = ("INNER JOIN LATERAL", "LEFT JOIN LATERAL")
 WRAPS: Final[tuple[Wrap, ...]] = (
@@ -341,7 +365,95 @@ def _gen_dml(rng: random.Random) -> str:
     )
 
 
+def _gen_condition(rng: random.Random, pool: list[tuple[str, ColType]]) -> str:
+    expr, kind = rng.choice(pool)
+    value = "'a'" if kind == "text" else str(rng.randint(0, 2))
+    other = rng.choice([c for c, t in pool if t == kind])
+    atom = rng.choice([
+        f"{expr} IS NOT NULL",
+        f"{expr} IS NULL",
+        f"{expr} = {value}",
+        f"{expr} <> {value}",
+        f"{expr} > {value}",
+        f"{value} <= {expr}",
+        f"{expr} = {other}",
+        f"{expr} IN ({value}, {value})",
+        f"{expr} IS DISTINCT FROM {value}",
+    ])
+    return f"NOT ({atom})" if rng.random() < 0.1 else atom
+
+
+def _gen_term(rng: random.Random, numbers: list[str], depth: int = 0) -> str:
+    if depth < 2 and rng.random() < 0.4:
+        left, right = _gen_term(rng, numbers, depth + 1), _gen_term(rng, numbers, depth + 1)
+        return f"({left} {rng.choice(['+', '-', '*'])} {right})"
+    return rng.choice([*numbers, *numbers, "1", "-2", "1.5", "NULL::integer"])
+
+
+# a relation, sometimes joined to a second one, with the columns both offer
+def _gen_narrow_source(rng: random.Random, base: str) -> tuple[str, list[tuple[str, ColType]]]:
+    pool = [(f"a.{c}", t) for c, t in NARROW_SOURCES[base]]
+    source = f"{base} a"
+    if rng.random() >= 0.4:
+        return source, pool
+    joined = rng.choice(list(NARROW_SOURCES))
+    columns = [(f"b.{c}", t) for c, t in NARROW_SOURCES[joined]]
+    inner = [c for c, t in columns if t == "int"]
+    outer = [c for c, t in pool if t == "int"]
+    side = f"(SELECT * FROM {joined} WHERE {_gen_condition(rng, [(c[2:], t) for c, t in columns])})"  # ruff: ignore[hardcoded-sql-expression]
+    kind, target = rng.choice(JOIN_KINDS[:3]), side if rng.random() < 0.3 else joined
+    return f"{source} {kind} {target} b ON {rng.choice(inner)} = {rng.choice(outer)}", pool + columns
+
+
+# conditions and arithmetic over one or two relations, in the shapes the scan and arithmetic proofs accept or refuse
+def _gen_narrow(rng: random.Random) -> str:
+    base = rng.choice(list(NARROW_SOURCES))
+    source, pool = _gen_narrow_source(rng, base)
+    conditions = [_gen_condition(rng, pool) for _ in range(rng.choice([0, 1, 1, 2, 3]))]
+    where = f" WHERE {rng.choice([' AND ', ' AND ', ' OR ']).join(conditions)}" if conditions else ""
+    numbers = [c for c, t in pool if t != "text"]
+    items = [c for c, _ in rng.sample(pool, k=rng.randint(1, min(3, len(pool))))]
+    items += [_gen_term(rng, numbers) for _ in range(rng.randint(0, 3))]
+    select = ", ".join(f"{item} AS c{i}" for i, item in enumerate(items))
+    core = f"SELECT {select} FROM {source}{where}"  # ruff: ignore[hardcoded-sql-expression]
+    # a column alias list that swaps the first two names, so a printed name is not the column's own. It stays out of the
+    # set operation below, whose proof still reads the catalog by name
+    if base in SWAPPABLE and rng.random() < 0.2:
+        first, second = (name for name, _ in NARROW_SOURCES[base][:2])
+        return core.replace(f"FROM {base} a", f"FROM {base} a({second}, {first})", 1)
+    return _wrap_narrow(rng, core, f"SELECT {select} FROM {source}", len(items))  # ruff: ignore[hardcoded-sql-expression]
+
+
+def _wrap_narrow(rng: random.Random, core: str, unfiltered: str, width: int) -> str:
+    names = ", ".join(f"c{i}" for i in range(width))
+    return rng.choice([
+        core,
+        core,
+        core,
+        f"{core} ORDER BY 1 LIMIT 3",
+        f"{core} GROUP BY {', '.join(str(i + 1) for i in range(width))}",
+        f"{core} UNION ALL {unfiltered}",
+        f"SELECT {names} FROM ({core}) x",  # ruff: ignore[hardcoded-sql-expression]
+        f"WITH c AS MATERIALIZED ({core}) SELECT {names} FROM c",  # ruff: ignore[hardcoded-sql-expression]
+    ])
+
+
+def _gen_narrow_dml(rng: random.Random) -> str:
+    table = rng.choice(["nums", "v_nums"])
+    where = rng.choice(["n IS NOT NULL", "n > 0", "n = 1", "s IS NOT NULL", "true"])
+    value = rng.choice(["NULL", "n", "n + 1"])
+    returned = ", ".join(rng.sample(["n", "n + 1", "id + 1", "s", "m * 2"], k=rng.randint(1, 3)))
+    update = f"UPDATE {table} SET n = {value}, s = NULL WHERE {where} RETURNING {returned}"  # ruff: ignore[hardcoded-sql-expression]
+    return rng.choice([
+        update,
+        f"WITH u AS (UPDATE {table} SET n = NULL WHERE {where} RETURNING n) SELECT n FROM u",  # ruff: ignore[hardcoded-sql-expression]
+        f"DELETE FROM {table} WHERE {where} RETURNING {returned}",  # ruff: ignore[hardcoded-sql-expression]
+    ])
+
+
 def generate(rng: random.Random) -> Generated:
+    if rng.random() < 0.35:
+        return Generated(sql=_gen_narrow_dml(rng) if rng.random() < 0.15 else _gen_narrow(rng))
     if rng.random() < 0.15:
         return Generated(sql=_gen_dml(rng))
     shape = _gen_shape(rng)
@@ -430,7 +542,14 @@ def _record_precision(report: FuzzReport, sql: str, verdict: list[tuple[bool, st
                 counts.examples.append(f"col {i}: {sql}")
 
 
+def create_fuzz_tables(dsn: str) -> None:
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        for statement in FUZZ_TABLES:
+            conn.execute(statement.encode())
+
+
 def run_fuzz(dsn: str, seed: int, count: int) -> FuzzReport:
+    create_fuzz_tables(dsn)
     rng = random.Random(seed)  # ruff: ignore[suspicious-non-cryptographic-random-usage]
     generated = [generate(rng) for _ in range(count)]
     report = FuzzReport(seed=seed, count=count)

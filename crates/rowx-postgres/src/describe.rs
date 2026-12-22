@@ -348,6 +348,92 @@ const SHADOWED_FUNCTIONS_SQL: &str = "\
 SELECT 1 FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) p.pronamespace \
 WHERE p.proname OPERATOR(pg_catalog.=) ANY($1::pg_catalog.text[]) AND n.nspname OPERATOR(pg_catalog.<>) 'pg_catalog' LIMIT 1";
 
+// every column of each relation that the plan's conditions can be trusted for: a table or materialized view
+// without row level security, whose policies would show as conditions the statement does not have. `NOT VALID` and
+// `NO INHERIT` constraints do not make a column NOT NULL for every row the relation can return.
+const SCANNED_COLUMNS_SQL: &str = "\
+WITH x AS ( \
+SELECT l.s, l.r, c.oid, a.attname::pg_catalog.text AS c, \
+    a.attnotnull AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint k WHERE k.conrelid OPERATOR(pg_catalog.=) a.attrelid \
+        AND k.contype OPERATOR(pg_catalog.=) 'n' AND (NOT k.convalidated OR k.connoinherit) AND k.conkey OPERATOR(pg_catalog.=) ARRAY[a.attnum]) AS nn, \
+    a.atttypid OPERATOR(pg_catalog.=) ANY (ARRAY[20, 21, 23, 700, 701, 1700]::pg_catalog.oid[]) AS num, \
+    t.typtype OPERATOR(pg_catalog.=) 'd' OR a.atttypid OPERATOR(pg_catalog.=) ANY (ARRAY[20, 21, 23, 700, 701, 790, 869, 1082, 1700, 3220]::pg_catalog.oid[]) AS operand, \
+    EXISTS (SELECT 1 FROM pg_catalog.pg_inherits i WHERE i.inhrelid OPERATOR(pg_catalog.=) c.oid) AS child \
+FROM ROWS FROM (pg_catalog.unnest($1::pg_catalog.text[]), pg_catalog.unnest($2::pg_catalog.text[])) AS l(s, r) \
+JOIN pg_catalog.pg_namespace n ON n.nspname OPERATOR(pg_catalog.=) l.s \
+JOIN pg_catalog.pg_class c ON c.relnamespace OPERATOR(pg_catalog.=) n.oid AND c.relname OPERATOR(pg_catalog.=) l.r \
+    AND c.relkind OPERATOR(pg_catalog.=) ANY (ARRAY['r', 'p', 'm']::pg_catalog.\"char\"[]) AND NOT c.relrowsecurity \
+JOIN pg_catalog.pg_attribute a ON a.attrelid OPERATOR(pg_catalog.=) c.oid AND a.attnum OPERATOR(pg_catalog.>) 0 AND NOT a.attisdropped \
+JOIN pg_catalog.pg_type t ON t.oid OPERATOR(pg_catalog.=) a.atttypid) \
+SELECT x.s, x.r, x.c, x.nn AND NOT EXISTS (SELECT 1 FROM x AS y WHERE y.oid OPERATOR(pg_catalog.=) x.oid AND y.operand AND NOT y.nn), \
+    x.num, x.child FROM x";
+
+// The plan prints operators by bare name, so every operator that shares the name is judged, and neither answer
+// depends on the `search_path`. A comparison is trusted only when all are strict. Arithmetic is not trusted when an
+// operator outside `pg_catalog` of that name can return a number (a number, a domain or a pseudo-type), because the
+// types of its operands cannot be told from their names.
+const OPERATORS_SQL: &str = "\
+SELECT o.oprname::pg_catalog.text, pg_catalog.bool_and(p.proisstrict), \
+    pg_catalog.bool_and(o.oprnamespace OPERATOR(pg_catalog.=) 'pg_catalog'::pg_catalog.regnamespace OR NOT ( \
+        t.typtype OPERATOR(pg_catalog.=) ANY (ARRAY['d', 'p']::pg_catalog.\"char\"[]) \
+        OR t.oid OPERATOR(pg_catalog.=) ANY (ARRAY[20, 21, 23, 700, 701, 1700]::pg_catalog.oid[]))) \
+FROM pg_catalog.pg_operator o JOIN pg_catalog.pg_proc p ON p.oid OPERATOR(pg_catalog.=) o.oprcode \
+JOIN pg_catalog.pg_type t ON t.oid OPERATOR(pg_catalog.=) o.oprresult \
+WHERE o.oprname OPERATOR(pg_catalog.=) ANY($1::pg_catalog.text[]::pg_catalog.name[]) GROUP BY o.oprname";
+
+// a failed lookup leaves the catalog empty, which proves nothing
+async fn narrowing_catalog(client: &Client, plan: &Value) -> explain::Catalog {
+    let relations = explain::scanned_relations(plan);
+    if relations.is_empty() {
+        return explain::Catalog::default();
+    }
+    read_narrowing_catalog(client, &relations)
+        .await
+        .unwrap_or_default()
+}
+
+async fn read_narrowing_catalog(
+    client: &Client,
+    relations: &[(String, String)],
+) -> Result<explain::Catalog, tokio_postgres::Error> {
+    let (schemas, names): (Vec<&str>, Vec<&str>) = relations
+        .iter()
+        .map(|(schema, relation)| (schema.as_str(), relation.as_str()))
+        .unzip();
+    let mut catalog = explain::Catalog::default();
+    for row in client
+        .query(SCANNED_COLUMNS_SQL, &[&schemas, &names])
+        .await?
+    {
+        catalog.columns.insert(
+            Origin {
+                schema: row.try_get(0)?,
+                relation: row.try_get(1)?,
+                column: row.try_get(2)?,
+            },
+            explain::Column {
+                not_null: row.try_get(3)?,
+                numeric: row.try_get(4)?,
+                inherits: row.try_get(5)?,
+            },
+        );
+    }
+    let operators: Vec<&str> = explain::COMPARISON_OPERATORS
+        .into_iter()
+        .chain(explain::ARITHMETIC_OPERATORS)
+        .collect();
+    for row in client.query(OPERATORS_SQL, &[&operators]).await? {
+        let name: String = row.try_get(0)?;
+        if row.try_get(1)? && explain::COMPARISON_OPERATORS.contains(&name.as_str()) {
+            catalog.strict.insert(name.clone());
+        }
+        if row.try_get(2)? && explain::ARITHMETIC_OPERATORS.contains(&name.as_str()) {
+            catalog.arithmetic.insert(name);
+        }
+    }
+    Ok(catalog)
+}
+
 async fn functions_are_unshadowed(client: &Client) -> bool {
     let names: Vec<&str> = explain::WHITELISTED_FUNCTIONS.to_vec();
     client
@@ -361,7 +447,12 @@ struct PlanVerdicts {
     promotions: Vec<Option<NullReason>>,
     set_operation: Vec<bool>,
     computed: Vec<bool>,
-    scan_filter: Vec<bool>,
+    // a base column a scan condition rejects NULL for
+    filtered: Vec<bool>,
+    arithmetic: Vec<bool>,
+    // whether a column's proof rests on a scan condition
+    on_condition: Vec<bool>,
+    modifies: bool,
 }
 
 // The EXPLAIN is a simple query, because the extended protocol would demand values for `$n`. It names the
@@ -430,14 +521,29 @@ async fn analyse_plan(
     origins: &[Option<Origin>],
 ) -> PlanVerdicts {
     let leaves = not_null_leaves(client, &explain::leaf_columns(plan)).await;
+    let mut catalog = narrowing_catalog(client, plan).await;
     // the lookup only runs when a function name is what proves a column
-    let functions = !explain::needs_function_check(plan, column_count)
-        || functions_are_unshadowed(client).await;
+    let needed = explain::needs_function_check(plan, column_count)
+        || (!catalog.columns.is_empty() && plan.to_string().contains("count("));
+    let functions = !needed || functions_are_unshadowed(client).await;
+    catalog.functions = functions;
+    let proofs = explain::prove(plan, column_count, origins, &catalog, true);
+    let unconditional = explain::prove(plan, column_count, origins, &catalog, false);
+    let on_condition = proofs
+        .filtered
+        .iter()
+        .zip(&proofs.arithmetic)
+        .zip(&unconditional.arithmetic)
+        .map(|((filtered, arithmetic), without)| *filtered || (*arithmetic && !without))
+        .collect();
     PlanVerdicts {
         promotions: explain::walk(plan, column_count, origins),
         set_operation: explain::proven_not_null(plan, column_count, &leaves),
         computed: explain::proven_computed(plan, column_count, functions),
-        scan_filter: explain::scan_filter_not_null(plan, column_count, origins),
+        filtered: proofs.filtered,
+        arithmetic: proofs.arithmetic,
+        on_condition,
+        modifies: explain::modifies(plan),
     }
 }
 
@@ -505,7 +611,9 @@ async fn plan_verdicts(
     let based = client.prepare_typed(sql, &types).await.ok()?;
     let mut verdicts = explain_statement(client, sql, &based, column_count, origins).await?;
     // A surrogate parameter type can select a different overload and therefore a different scan filter.
-    verdicts.scan_filter.fill(false);
+    verdicts.filtered.fill(false);
+    verdicts.arithmetic.fill(false);
+    verdicts.on_condition.fill(false);
     Some(verdicts)
 }
 
@@ -515,6 +623,15 @@ struct Slot {
     attnum: Option<i16>,
     nullable: bool,
     reason: NullReason,
+    // the NOT NULL verdict rests on a scan condition
+    on_condition: bool,
+}
+
+// whether a view column is NOT NULL, and whether that rests on a scan condition
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ViewVerdict {
+    not_null: bool,
+    on_condition: bool,
 }
 
 // a view column is resolved at most 8 views deep
@@ -526,8 +643,8 @@ struct ViewCtx {
     pinned: bool,
     // the chain of views being resolved, which catches a cycle and bounds the depth
     visited: Vec<u32>,
-    // per view: whether each output column is NOT NULL, or `None` when the view falls back to Nullable
-    cache: HashMap<u32, Option<Vec<bool>>>,
+    // per view: the verdict for each output column, or `None` when the view falls back to Nullable
+    cache: HashMap<u32, Option<Vec<ViewVerdict>>>,
 }
 
 // One catalog query (base nullability), the views behind the view columns, and the plan pass. Returns whether
@@ -554,10 +671,12 @@ async fn refine(
             slot.reason = reason.clone();
             if *is_view
                 && let Some((oid, attnum)) = slot.table_oid.zip(slot.attnum)
-                && view_column_not_null(client, oid, attnum, ctx).await
+                && let Some(verdict) = view_column_verdict(client, oid, attnum, ctx).await
+                && verdict.not_null
             {
                 slot.nullable = false;
                 slot.reason = NullReason::ViewColumn;
+                slot.on_condition = verdict.on_condition;
             }
         }
         column_origins.push(found.map(|(_, origin, _)| origin.clone()));
@@ -567,36 +686,8 @@ async fn refine(
         return Ok(true);
     }
     if let Some(verdicts) = plan_verdicts(client, sql, stmt, slots.len(), &column_origins).await {
-        for (((((slot, promotion), proven), computed), scan_filter), column) in slots
-            .iter_mut()
-            .zip(verdicts.promotions)
-            .zip(verdicts.set_operation)
-            .zip(verdicts.computed)
-            .zip(verdicts.scan_filter)
-            .zip(stmt.columns())
-        {
-            if slot.reason == NullReason::Computed && (proven || computed) {
-                slot.nullable = false;
-                slot.reason = if computed {
-                    NullReason::ComputedExpr
-                } else {
-                    NullReason::SetOperation
-                };
-            }
-            if slot.reason == NullReason::NullableColumn
-                && scan_filter
-                && matches!(
-                    base_type(column.type_()).kind(),
-                    Kind::Simple | Kind::Enum(_)
-                )
-            {
-                slot.nullable = false;
-                slot.reason = NullReason::ScanFilterNotNull;
-            }
-            if let Some(reason) = promotion {
-                slot.nullable = true;
-                slot.reason = reason;
-            }
+        for (position, (slot, column)) in slots.iter_mut().zip(stmt.columns()).enumerate() {
+            apply_verdicts(slot, column.type_(), &verdicts, position);
         }
         Ok(true)
     } else {
@@ -604,8 +695,64 @@ async fn refine(
             if slot.reason == NullReason::Computed {
                 slot.reason = NullReason::ExplainFailed;
             }
+            // without a plan the statement may write, so a view's scan condition is not trusted
+            if slot.on_condition {
+                distrust_view_condition(slot);
+            }
         }
         Ok(false)
+    }
+}
+
+// a written row can differ from the row the view's condition saw
+fn distrust_view_condition(slot: &mut Slot) {
+    slot.nullable = true;
+    slot.reason = NullReason::ForeignOrView;
+    slot.on_condition = false;
+}
+
+fn is_builtin_number(ty: &Type) -> bool {
+    [
+        Type::INT2,
+        Type::INT4,
+        Type::INT8,
+        Type::FLOAT4,
+        Type::FLOAT8,
+        Type::NUMERIC,
+    ]
+    .contains(ty)
+}
+
+fn apply_verdicts(slot: &mut Slot, ty: &Type, verdicts: &PlanVerdicts, position: usize) {
+    let flag = |flags: &[bool]| flags.get(position).copied().unwrap_or(false);
+    if verdicts.modifies && slot.on_condition {
+        distrust_view_condition(slot);
+    }
+    if slot.reason == NullReason::Computed {
+        let computed =
+            flag(&verdicts.computed) || (flag(&verdicts.arithmetic) && is_builtin_number(ty));
+        if computed || flag(&verdicts.set_operation) {
+            slot.nullable = false;
+            slot.reason = if computed {
+                NullReason::ComputedExpr
+            } else {
+                NullReason::SetOperation
+            };
+            slot.on_condition = computed && flag(&verdicts.on_condition);
+        }
+    }
+    if slot.reason == NullReason::NullableColumn
+        && flag(&verdicts.filtered)
+        && matches!(base_type(ty).kind(), Kind::Simple | Kind::Enum(_))
+    {
+        slot.nullable = false;
+        slot.reason = NullReason::ScanFilterNotNull;
+        slot.on_condition = true;
+    }
+    if let Some(Some(reason)) = verdicts.promotions.get(position) {
+        slot.nullable = true;
+        slot.reason = reason.clone();
+        slot.on_condition = false;
     }
 }
 
@@ -621,16 +768,19 @@ fn definition_statement(definition: &str) -> Option<&str> {
     (!text.trim().is_empty()).then_some(text)
 }
 
-async fn view_column_not_null(client: &Client, view: u32, attnum: i16, ctx: &mut ViewCtx) -> bool {
-    let Some(verdicts) = view_verdicts(client, view, ctx).await else {
-        return false;
-    };
-    let Some(live) = live_attnums(client, view).await else {
-        return false;
-    };
+async fn view_column_verdict(
+    client: &Client,
+    view: u32,
+    attnum: i16,
+    ctx: &mut ViewCtx,
+) -> Option<ViewVerdict> {
+    let verdicts = view_verdicts(client, view, ctx).await?;
+    let live = live_attnums(client, view).await?;
     // a view without a matching shape is not trusted
-    live.len() == verdicts.len()
-        && output_position(&live, attnum).is_some_and(|i| verdicts.get(i).copied().unwrap_or(false))
+    if live.len() != verdicts.len() {
+        return None;
+    }
+    verdicts.get(output_position(&live, attnum)?).copied()
 }
 
 async fn live_attnums(client: &Client, view: u32) -> Option<Vec<i16>> {
@@ -646,7 +796,7 @@ async fn live_attnums(client: &Client, view: u32) -> Option<Vec<i16>> {
     rows.iter().map(|r| r.try_get(0).ok()).collect()
 }
 
-async fn view_verdicts(client: &Client, view: u32, ctx: &mut ViewCtx) -> Option<Vec<bool>> {
+async fn view_verdicts(client: &Client, view: u32, ctx: &mut ViewCtx) -> Option<Vec<ViewVerdict>> {
     if let Some(cached) = ctx.cache.get(&view) {
         return cached.clone();
     }
@@ -662,7 +812,11 @@ async fn view_verdicts(client: &Client, view: u32, ctx: &mut ViewCtx) -> Option<
 
 // `SET LOCAL search_path = pg_catalog` makes `pg_get_viewdef` qualify every name, so the definition cannot
 // resolve to a different table under the checker's own path; the transaction is always rolled back
-async fn pinned_view_verdicts(client: &Client, view: u32, ctx: &mut ViewCtx) -> Option<Vec<bool>> {
+async fn pinned_view_verdicts(
+    client: &Client,
+    view: u32,
+    ctx: &mut ViewCtx,
+) -> Option<Vec<ViewVerdict>> {
     let outermost = !ctx.pinned;
     if outermost {
         if client
@@ -688,7 +842,7 @@ async fn savepointed_view_verdicts(
     client: &Client,
     view: u32,
     ctx: &mut ViewCtx,
-) -> Option<Vec<bool>> {
+) -> Option<Vec<ViewVerdict>> {
     client.batch_execute("SAVEPOINT rowx_view").await.ok()?;
     let verdicts = definition_verdicts(client, view, ctx).await;
     let end = if verdicts.is_some() {
@@ -717,7 +871,11 @@ SELECT c.relkind OPERATOR(pg_catalog.=) 'v' \
             WHERE r.ev_class OPERATOR(pg_catalog.=) c.oid AND NOT pg_catalog.has_table_privilege(d.refobjid, 'SELECT'))) \
 FROM pg_catalog.pg_class c WHERE c.oid OPERATOR(pg_catalog.=) $1::pg_catalog.oid";
 
-async fn definition_verdicts(client: &Client, view: u32, ctx: &mut ViewCtx) -> Option<Vec<bool>> {
+async fn definition_verdicts(
+    client: &Client,
+    view: u32,
+    ctx: &mut ViewCtx,
+) -> Option<Vec<ViewVerdict>> {
     let eligible: bool = client
         .query_opt(VIEW_ELIGIBLE_SQL, &[&view])
         .await
@@ -745,7 +903,7 @@ async fn analyse_definition(
     client: &Client,
     definition: &str,
     ctx: &mut ViewCtx,
-) -> Option<Vec<bool>> {
+) -> Option<Vec<ViewVerdict>> {
     let sql = definition_statement(definition)?;
     let stmt = client.prepare(sql).await.ok()?;
     let mut slots: Vec<Slot> = stmt
@@ -762,13 +920,22 @@ async fn analyse_definition(
                 } else {
                     NullReason::Computed
                 },
+                on_condition: false,
             }
         })
         .collect();
     let plan_ran = Box::pin(refine(client, sql, &stmt, &mut slots, ctx))
         .await
         .ok()?;
-    plan_ran.then(|| slots.iter().map(|s| !s.nullable).collect())
+    plan_ran.then(|| {
+        slots
+            .iter()
+            .map(|s| ViewVerdict {
+                not_null: !s.nullable,
+                on_condition: s.on_condition,
+            })
+            .collect()
+    })
 }
 
 fn apply_overrides(col: &mut ColumnInfo) {
@@ -852,6 +1019,7 @@ pub async fn describe(client: &Client, sql: &str) -> Result<Describe, Error> {
             attnum: c.attnum,
             nullable: c.nullable,
             reason: c.reason.clone(),
+            on_condition: false,
         })
         .collect();
     refine(client, sql, &stmt, &mut slots, &mut ViewCtx::default()).await?;
@@ -871,7 +1039,7 @@ mod tests {
     use tokio_postgres::types::{Kind, Type};
 
     use super::{
-        EXPLAIN_SENT, Unsupported, ViewCtx, analyse_definition, base_param_types,
+        EXPLAIN_SENT, Unsupported, ViewCtx, ViewVerdict, analyse_definition, base_param_types,
         definition_statement, describe, explain_execute_sql, extension_candidates, impostor,
         output_position, resolve, unresolved_leaf,
     };
@@ -1072,7 +1240,10 @@ mod tests {
         let definition = "SELECT ';' AS a;";
         assert_eq!(
             analyse_definition(&client, definition, &mut ctx).await,
-            Some(vec![true])
+            Some(vec![ViewVerdict {
+                not_null: true,
+                on_condition: false
+            }])
         );
     }
 

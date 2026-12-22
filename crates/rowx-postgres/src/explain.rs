@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
 
@@ -6,9 +6,14 @@ use crate::describe::NullReason;
 
 mod boundaries;
 mod computed;
+mod narrow;
 mod setop;
 
 pub use computed::{WHITELISTED_FUNCTIONS, needs_function_check, proven_computed};
+pub use narrow::{
+    ARITHMETIC_OPERATORS, COMPARISON_OPERATORS, Catalog, Column, Proofs, modifies, prove,
+    scanned_relations,
+};
 use setop::carries_set_operation;
 pub use setop::{NotNullLeaves, leaf_columns, proven_not_null};
 
@@ -81,8 +86,6 @@ pub fn walk(
     promotions
 }
 
-// Only the entire deparsed predicate on a single physical scan is a proof. Restrict identifiers to
-// unquoted lower-case PostgreSQL identifiers, so spelling cannot conceal a different expression.
 // only a plain unquoted lowercase identifier is trusted to be the attribute name
 fn is_plain_ident(text: &str) -> bool {
     let mut chars = text.chars();
@@ -90,55 +93,6 @@ fn is_plain_ident(text: &str) -> bool {
         .next()
         .is_some_and(|c| c.is_ascii_lowercase() || c == '_')
         && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
-}
-
-#[must_use]
-pub(crate) fn scan_filter_not_null(
-    plan: &Value,
-    column_count: usize,
-    origins: &[Option<Origin>],
-) -> Vec<bool> {
-    let mut proven = vec![false; column_count];
-    let Some(root) = plan.get(0).and_then(|entry| entry.get("Plan")) else {
-        return proven;
-    };
-    if !matches!(
-        str_key(root, "Node Type"),
-        Some("Seq Scan" | "Index Scan" | "Index Only Scan")
-    ) || children(root).next().is_some()
-    {
-        return proven;
-    }
-    let (Some(schema), Some(relation), Some(alias), Some(filter)) = (
-        str_key(root, "Schema"),
-        str_key(root, "Relation Name"),
-        str_key(root, "Alias"),
-        str_key(root, "Filter"),
-    ) else {
-        return proven;
-    };
-    if !is_plain_ident(alias) {
-        return proven;
-    }
-    let Some(output) = root.get("Output").and_then(Value::as_array) else {
-        return proven;
-    };
-    if output.len() != column_count || origins.len() != column_count {
-        return proven;
-    }
-    for ((slot, expr), origin) in proven.iter_mut().zip(output).zip(origins) {
-        let (Some(expr), Some(origin)) = (expr.as_str(), origin.as_ref()) else {
-            continue;
-        };
-        if origin.schema != schema || origin.relation != relation || !is_plain_ident(&origin.column)
-        {
-            continue;
-        }
-        let qualified = format!("{alias}.{}", origin.column);
-        *slot = (expr == origin.column || expr == qualified)
-            && filter == format!("({qualified} IS NOT NULL)");
-    }
-    proven
 }
 
 fn children(node: &Value) -> impl Iterator<Item = &Value> {
@@ -192,10 +146,29 @@ fn mark_joins(node: &Value, inherited: Option<&NullReason>, marked: &mut Marked)
         }
     }
 
+    // an Append prints no `Output` and its children use other aliases, so marking them misses the names this join
+    // prints. Every output that the preserved side does not print is taken to come from the nullable side.
+    if children(node).any(|child| null_extends(join_type, child) && has_append(child)) {
+        let preserved: HashSet<&str> = children(node)
+            .filter(|child| !null_extends(join_type, child))
+            .flat_map(outputs)
+            .collect();
+        for expr in outputs(node).filter(|expr| !preserved.contains(expr)) {
+            marked
+                .entry(expr.to_owned())
+                .or_insert_with(|| reason.clone());
+        }
+    }
+
     for child in children(node) {
         let null_extended = null_extends(join_type, child).then_some(&reason);
         mark_joins(child, null_extended.or(inherited), marked);
     }
+}
+
+fn has_append(node: &Value) -> bool {
+    matches!(str_key(node, "Node Type"), Some("Append" | "Merge Append"))
+        || children(node).any(has_append)
 }
 
 #[cfg(test)]
@@ -550,23 +523,27 @@ mod join {
         );
     }
 
+    // a partitioned table on the nullable side plans as an Append, whose children print their own aliases
     #[test]
-    fn scan_filter_requires_exact_identity_and_shape() {
-        let plan = json!([{ "Plan": { "Node Type": "Seq Scan", "Schema": "public",
-            "Relation Name": "users", "Alias": "u", "Output": ["u.email"],
-            "Filter": "(u.email IS NOT NULL)" } }]);
-        let origins = [Some(origin("users", "email"))];
-        assert_eq!(super::scan_filter_not_null(&plan, 1, &origins), [true]);
-        let mut other = plan.clone();
-        other[0]["Plan"]["Filter"] = json!("((u.email IS NOT NULL) OR (u.email IS NULL))");
-        assert_eq!(super::scan_filter_not_null(&other, 1, &origins), [false]);
+    fn append_on_the_nullable_side_marks_the_join_outputs() {
+        let scan = |alias: &str| {
+            json!({ "Node Type": "Seq Scan", "Parent Relationship": "Member",
+                "Output": [format!("{alias}.k")] })
+        };
+        let plan = json!([{ "Plan": { "Node Type": "Hash Join", "Join Type": "Left",
+            "Output": ["a.id", "b.k"],
+            "Plans": [
+                { "Node Type": "Seq Scan", "Parent Relationship": "Outer", "Output": ["a.id"] },
+                { "Node Type": "Append", "Parent Relationship": "Inner",
+                    "Plans": [scan("b_1"), scan("b_2")] },
+            ] } }]);
         assert_eq!(
-            super::scan_filter_not_null(&plan, 1, &[Some(origin("posts", "email"))]),
-            [false]
+            walk(&plan, 2, &[])
+                .iter()
+                .map(Option::is_some)
+                .collect::<Vec<_>>(),
+            [false, true]
         );
-        other = plan;
-        other[0]["Plan"]["Plans"] = json!([{ "Node Type": "Result" }]);
-        assert_eq!(super::scan_filter_not_null(&other, 1, &origins), [false]);
     }
 
     #[test]
