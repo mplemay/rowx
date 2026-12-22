@@ -17,7 +17,9 @@ use super::computed::{
     is_marked, is_not_null, is_number, is_string_constant, matching_close, skip_quoted,
     strip_parens,
 };
-use super::{Marked, Origin, carries_set_operation, children, is_plain_ident, mark_joins, str_key};
+use super::{
+    Marked, Origin, any_node, carries_set_operation, children, is_plain_ident, mark_joins, str_key,
+};
 
 pub const COMPARISON_OPERATORS: [&str; 6] = ["=", "<>", "<", "<=", ">", ">="];
 pub const ARITHMETIC_OPERATORS: [&str; 5] = ["+", "-", "*", "/", "%"];
@@ -107,10 +109,6 @@ fn root(plan: &Value) -> Option<&Value> {
     plan.get(0)?.get("Plan")
 }
 
-fn any_node(node: &Value, test: &impl Fn(&Value) -> bool) -> bool {
-    test(node) || children(node).any(|child| any_node(child, test))
-}
-
 /// Whether the plan writes: a `RETURNING` row can differ from the row a scan condition saw.
 #[must_use]
 pub fn modifies(plan: &Value) -> bool {
@@ -179,6 +177,15 @@ fn tokens(text: &str) -> Option<Vec<(usize, &str)>> {
     }
     found.push((start, text.get(start..)?));
     Some(found)
+}
+
+// whether an arithmetic or comparison operator stands outside every bracket and quote
+pub(super) fn has_operator(text: &str) -> bool {
+    tokens(text).is_some_and(|tokens| {
+        tokens.iter().any(|(_, token)| {
+            ARITHMETIC_OPERATORS.contains(token) || COMPARISON_OPERATORS.contains(token)
+        })
+    })
 }
 
 // the inside of `(...)` when the first bracket closes at the very end

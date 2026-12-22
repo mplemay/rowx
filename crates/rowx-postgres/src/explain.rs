@@ -147,13 +147,18 @@ fn mark_joins(node: &Value, inherited: Option<&NullReason>, marked: &mut Marked)
     }
 
     // an Append prints no `Output` and its children use other aliases, so marking them misses the names this join
-    // prints. Every output that the preserved side does not print is taken to come from the nullable side.
+    // prints. An output is taken to come from the nullable side unless the plan shows that it does not.
     if children(node).any(|child| null_extends(join_type, child) && has_append(child)) {
-        let preserved: HashSet<&str> = children(node)
-            .filter(|child| !null_extends(join_type, child))
-            .flat_map(outputs)
-            .collect();
-        for expr in outputs(node).filter(|expr| !preserved.contains(expr)) {
+        let (nullable, preserved): (Vec<&Value>, Vec<&Value>) =
+            children(node).partition(|child| null_extends(join_type, child));
+        let printed: HashSet<&str> = preserved.iter().copied().flat_map(outputs).collect();
+        for expr in outputs(node) {
+            if printed.contains(expr)
+                || is_computed_here(expr)
+                || is_column_of(expr, &preserved, &nullable)
+            {
+                continue;
+            }
             marked
                 .entry(expr.to_owned())
                 .or_insert_with(|| reason.clone());
@@ -166,9 +171,74 @@ fn mark_joins(node: &Value, inherited: Option<&NullReason>, marked: &mut Marked)
     }
 }
 
+// Whether a node computes `expr` itself, from columns and constants alone. EXPLAIN wraps a value that a node below
+// computed in parentheses of its own, `(concat(b.e))`, so parentheses that are not a call's must hold an operation.
+fn is_computed_here(expr: &str) -> bool {
+    let bytes = expr.as_bytes();
+    let mut found = false;
+    let mut index = 0;
+    while let Some(&byte) = bytes.get(index) {
+        match byte {
+            b'\'' | b'"' => match computed::skip_quoted(bytes, index) {
+                Some(end) => index = end,
+                None => return false,
+            },
+            b'(' => {
+                found = true;
+                let call = index
+                    .checked_sub(1)
+                    .and_then(|before| bytes.get(before))
+                    .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'"'));
+                let operation = || {
+                    computed::matching_close(expr, index)
+                        .and_then(|close| expr.get(index + 1..close))
+                        .is_some_and(narrow::has_operator)
+                };
+                if !call && !operation() {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    found
+}
+
+fn any_node(node: &Value, test: &impl Fn(&Value) -> bool) -> bool {
+    test(node) || children(node).any(|child| any_node(child, test))
+}
+
+// Whether `expr` is a column of a relation that only `sides` scan. The scans under an Append of `a` are named `a_1`,
+// `a_2` and so on. An outer join inside `sides` may null the column under another name, so then nothing is known.
+fn is_column_of(expr: &str, sides: &[&Value], others: &[&Value]) -> bool {
+    let Some((alias, column)) = expr.split_once('.') else {
+        return false;
+    };
+    if !is_plain_ident(alias) || !is_plain_ident(column) {
+        return false;
+    }
+    let scans = |node: &Value| {
+        str_key(node, "Alias").is_some_and(|name| {
+            name.strip_prefix(alias).is_some_and(|rest| {
+                rest.is_empty()
+                    || rest.strip_prefix('_').is_some_and(|digits| {
+                        !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+                    })
+            })
+        })
+    };
+    let outer_join =
+        |node: &Value| children(node).any(|child| null_extends(str_key(node, "Join Type"), child));
+    sides.iter().any(|side| any_node(side, &scans))
+        && !sides.iter().any(|side| any_node(side, &outer_join))
+        && !others.iter().any(|other| any_node(other, &scans))
+}
+
 fn has_append(node: &Value) -> bool {
-    matches!(str_key(node, "Node Type"), Some("Append" | "Merge Append"))
-        || children(node).any(has_append)
+    any_node(node, &|node| {
+        matches!(str_key(node, "Node Type"), Some("Append" | "Merge Append"))
+    })
 }
 
 #[cfg(test)]
@@ -521,6 +591,51 @@ mod join {
             mapped("scan_boundary_union_all", &[Some(origin("posts", "title"))]),
             [Some(boundary("x"))]
         );
+    }
+
+    #[test]
+    fn only_expressions_without_a_value_from_below_are_computed_here() {
+        for expr in [
+            "COALESCE(b.k, 0)",
+            "(u.id + 1)",
+            "((u.id + 1) * 2)",
+            "COALESCE((b.k + 1), 0)",
+            "COALESCE(b.e, '(x)'::text)",
+        ] {
+            assert!(super::is_computed_here(expr), "{expr}");
+        }
+        for expr in [
+            "b.k",
+            "b.\"a(b\"",
+            "(concat(b.e))",
+            "((b.k + 1))",
+            "('x'::text)",
+            "(CASE WHEN (b.k > 1) THEN 1 ELSE 2 END)",
+            "(count(*) OVER (?))",
+            "COALESCE((concat(b.e)), 'q'::text)",
+            "((count(*)) + 1)",
+        ] {
+            assert!(!super::is_computed_here(expr), "{expr}");
+        }
+    }
+
+    #[test]
+    fn a_column_is_traced_to_the_side_that_scans_it() {
+        let append = |alias: &str| {
+            json!({ "Node Type": "Append", "Plans": [
+                { "Node Type": "Seq Scan", "Alias": format!("{alias}_1") },
+                { "Node Type": "Seq Scan", "Alias": format!("{alias}_2") },
+            ] })
+        };
+        let (a, b) = (append("a"), append("b"));
+        assert!(super::is_column_of("a.k", &[&a], &[&b]));
+        assert!(!super::is_column_of("b.k", &[&a], &[&b]));
+        assert!(!super::is_column_of("a.k", &[&a], &[&a]));
+        let joined = json!({ "Node Type": "Hash Join", "Join Type": "Left", "Plans": [
+            { "Node Type": "Seq Scan", "Alias": "a", "Parent Relationship": "Outer" },
+            { "Node Type": "Seq Scan", "Alias": "c", "Parent Relationship": "Inner" },
+        ] });
+        assert!(!super::is_column_of("a.k", &[&joined], &[&b]));
     }
 
     // a partitioned table on the nullable side plans as an Append, whose children print their own aliases

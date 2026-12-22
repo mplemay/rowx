@@ -335,6 +335,32 @@ def test_partitioned_table_on_the_nullable_side(schema: str, join: str) -> None:
     assert verdicts(schema, sql) == [(True, "OuterJoin")] * 2
 
 
+# the join prints values it computes and columns of its other side, which the nullable side does not null
+@pytest.mark.parametrize(
+    ("sql", "expected"),
+    [
+        ("SELECT COALESCE(b.k, 0) FROM users u LEFT JOIN parted b ON b.k = u.id", [(False, "ComputedExpr")]),
+        (
+            "SELECT a.k, b.k FROM parted a LEFT JOIN parted b ON b.k = a.k",
+            [(False, "NotNullColumn"), (True, "OuterJoin")],
+        ),
+        (
+            "SELECT a.k, b.k FROM parted a LEFT JOIN parted b ON b.k = a.k + 1 AND b.e = a.e",
+            [(False, "NotNullColumn"), (True, "OuterJoin")],
+        ),
+        (
+            "SELECT x.c, COALESCE(x.c, NULL) FROM users u LEFT JOIN (SELECT k, concat(e) AS c FROM parted) x ON x.k = u.id",
+            [(True, "OuterJoin"), (True, "OuterJoin")],
+        ),
+    ],
+)
+def test_other_outputs_of_a_join_to_a_partitioned_table(
+    schema: str, sql: str, expected: list[tuple[bool, str]]
+) -> None:
+    setup(schema, "SELECT 1")
+    assert verdicts(schema, sql) == expected
+
+
 def test_shadowed_count_is_not_an_operand(schema: str) -> None:
     setup(
         schema,
