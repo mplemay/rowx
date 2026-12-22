@@ -226,8 +226,8 @@ FIXTURES_INNER: Final[str] = textwrap.dedent(
 
     def test_module_only(rowx_connection):
         assert tags(rowx_connection) == ["module"]
-        sql = t"SELECT pg_catalog.to_regclass('_rowx_fixtures') IS NULL"
-        assert asyncio.run(query_unchecked[tuple[bool]](sql).one(rowx_connection)) == (True,)
+        sql = t"SELECT count(*) FROM pg_catalog.pg_class WHERE starts_with(relname, '_rowx_fixtures')"
+        assert asyncio.run(query_unchecked[tuple[int]](sql).one(rowx_connection)) == (0,)
     """
 )
 

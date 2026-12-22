@@ -602,6 +602,17 @@ def test_fixtures_reach_only_their_own_test(project: Project) -> None:
         assert raw.execute("SELECT count(*) FROM log").fetchone() == (0,)
 
 
+def test_fixtures_never_use_a_table_the_project_has(project: Project) -> None:
+    project.pytester.makepyprojecttoml(
+        '[tool.pytest.ini_options]\n\n[tool.rowx.migrate]\ndir = "migrations"\ntable = "_rowx_fixtures"\n'
+    )
+    project.write_migration(2, "CREATE TABLE log (id INTEGER PRIMARY KEY, tag TEXT NOT NULL UNIQUE);")
+    project.write_fixture("fixtures/one.sql", tag("one"))
+    project.write_fixture("fixtures/two.sql", tag("two"))
+    project.write_fixture("test_isolation.py", ISOLATION_INNER)
+    project.run("test_isolation.py").assert_outcomes(passed=3)
+
+
 def test_a_bad_fixture_fails_its_test_with_the_file_and_the_test(project: Project) -> None:
     project.write_migration(2, "CREATE TABLE log (id INTEGER PRIMARY KEY, tag TEXT NOT NULL);")
     project.write_fixture("fixtures/one.sql", tag("one"))

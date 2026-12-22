@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
+from secrets import token_hex
 from typing import TYPE_CHECKING, Any, Final, NoReturn, Protocol
 
 import pytest
@@ -38,7 +39,7 @@ REQUIRE_DATABASE_INI: Final[str] = "rowx_require_database"
 INTERRUPT_START_WAIT: Final[float] = 5.0
 FIXTURES_MARKER: Final[str] = "rowx_fixtures"
 FIXTURES_DIRECTORY: Final[str] = "fixtures"
-FIXTURES_TABLE: Final[str] = "_rowx_fixtures"
+FIXTURES_TABLE_PREFIX: Final[str] = "_rowx_fixtures_"
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
@@ -279,12 +280,14 @@ def read_fixtures(item: pytest.Item) -> tuple[SqlFixture, ...]:
 
 
 async def load_fixtures(provisioner: Provisioner, url: str, directory: Path) -> None:
+    # a new name each time, so it is never the project's own history table or one its migrations created
+    table = f"{FIXTURES_TABLE_PREFIX}{token_hex(8)}"
     # the migrator is what already runs a file of many statements on every backend
-    await backend_for(url).migrations(url, directory, table=FIXTURES_TABLE).run_on(url)
+    await backend_for(url).migrations(url, directory, table=table).run_on(url)
     # the history table is only the migrator's bookkeeping, so the test never sees it
     conn = await provisioner.connect(url)
     try:
-        await query_unchecked[tuple[()]](t"DROP TABLE {FIXTURES_TABLE:ident}").execute(conn)
+        await query_unchecked[tuple[()]](t"DROP TABLE {table:ident}").execute(conn)
     finally:
         await conn.close()
 
