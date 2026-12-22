@@ -326,6 +326,39 @@ def test_session_state_does_not_leak_between_checkouts(schema: str, *, reset_que
         assert after[1:4] == (before[1], 0, 0)
 
 
+@pytest.mark.parametrize("open_transaction", [False, True])
+def test_sequence_state_does_not_leak_between_checkouts(schema: str, *, open_transaction: bool) -> None:
+    async def run() -> tuple[int, int, int, list[str]]:
+        sqlstates: list[str] = []
+        async with Pool(schema, max_size=1) as pool:
+            async with pool.acquire() as conn:
+                first = await backend_pid(conn)
+                # survives the reset but not a new session, which the embedded engine gives the same backend pid
+                await query(t"PREPARE kept AS SELECT 1").execute(conn)
+                await query(t"CREATE SEQUENCE counter").execute(conn)
+                assert await query[int](t"SELECT nextval('counter')").one(conn) == 1
+                assert await query[int](t"SELECT currval('counter')").one(conn) == 1
+                assert await query[int](t"SELECT lastval()").one(conn) == 1
+                # covers the reset batch behind ROLLBACK as well as the one behind the idle guard
+                if open_transaction:
+                    await query(t"BEGIN").execute(conn)
+            async with pool.acquire() as conn:
+                second = await backend_pid(conn)
+                kept = await query[int](t"SELECT count(*)::int4 FROM pg_prepared_statements WHERE name = 'kept'").one(
+                    conn
+                )
+                for statement in (t"SELECT lastval()", t"SELECT currval('counter')"):
+                    with pytest.raises(DatabaseError) as caught:
+                        await query_unchecked[int](statement).one(conn)
+                    sqlstates.append(caught.value.sqlstate)
+        return first, second, kept, sqlstates
+
+    first, second, kept, sqlstates = asyncio.run(run())
+    assert (first, kept) == (second, 1)
+    # object_not_in_prerequisite_state: not yet defined in this session
+    assert sqlstates == ["55000", "55000"]
+
+
 def test_hooks_run_once_per_connection_acquire_and_release(schema: str) -> None:
     counts: Counter[str] = Counter()
 
