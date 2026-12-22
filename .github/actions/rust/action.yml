@@ -23,7 +23,7 @@ runs:
       with:
         version: v2.5.1
         cache-key-prefix: kache-${{ inputs.cache-key }}
-        save-cache: ${{ inputs.save-cache == 'true' && github.ref == 'refs/heads/main' }}
+        save-cache: ${{ inputs.save-cache }}
         cache-dir: ${{ runner.temp }}/kache
         # proc macros, build scripts and test binaries
         cache-executables: "true"
