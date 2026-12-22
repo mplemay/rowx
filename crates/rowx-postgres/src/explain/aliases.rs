@@ -11,7 +11,8 @@ const NAME_BYTES: usize = 63;
 
 // the reserved and type-or-function keywords, none of which can be an alias without quotes; a word missing here
 // only makes the answer more cautious
-const NOT_ALIASES: [&str; 40] = [
+const NOT_ALIASES: [&str; 41] = [
+    "as",
     "and",
     "case",
     "collate",
@@ -199,6 +200,14 @@ fn tokens(text: &str) -> Option<Vec<Token>> {
     Some(found)
 }
 
+fn is_alias(token: &Token) -> bool {
+    match token {
+        Token::Word(word) => !NOT_ALIASES.contains(&word.as_str()),
+        Token::Quoted(_) => true,
+        Token::Symbol(_) => false,
+    }
+}
+
 // whether an alias and a column list follow, after the `*` or `)` that may close `t *` and `ONLY (t)`
 fn has_column_list(rest: &[Token]) -> bool {
     let mut rest = rest;
@@ -206,12 +215,8 @@ fn has_column_list(rest: &[Token]) -> bool {
         rest = tail;
     }
     match rest {
-        [first, alias, Token::Symbol(b'('), ..] if first.is_word("as") => alias.name().is_some(),
-        [alias, Token::Symbol(b'('), ..] => match alias {
-            Token::Word(word) => !NOT_ALIASES.contains(&word.as_str()),
-            Token::Quoted(_) => true,
-            Token::Symbol(_) => false,
-        },
+        [first, alias, Token::Symbol(b'('), ..] if first.is_word("as") => is_alias(alias),
+        [alias, Token::Symbol(b'('), ..] => is_alias(alias),
         _ => false,
     }
 }
@@ -288,6 +293,7 @@ mod tests {
             "INSERT INTO t (id) VALUES (1)",
             "INSERT INTO t AS a (id) VALUES (1)",
             "INSERT INTO public.t AS a (id) VALUES (1)",
+            "WITH t AS (SELECT 1) SELECT * FROM t",
             "SELECT 't a(id)' -- t a(id)\n /* t a(id) */ FROM x",
             "SELECT $q$ t a(id) $q$ FROM x",
             "SELECT id FROM x a(id)",
