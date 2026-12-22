@@ -1285,3 +1285,91 @@ async def test_cancelling_a_script_keeps_nothing(schema: str) -> None:
         with pytest.raises(asyncio.CancelledError):
             await task
         assert await script_rows(conn) == []
+
+
+# a COPY left unanswered hangs the connection, so every COPY test is bounded as a whole, closing included
+COPY_LIMIT: Final[float] = 30.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("script", "kept"),
+    [(t"COPY scripted TO STDOUT", [1]), (t"COPY scripted TO STDOUT; INSERT INTO scripted VALUES (2)", [1, 2])],
+)
+async def test_a_script_that_copies_to_the_client_runs_to_its_end_and_fails(
+    schema: str, script: Template, kept: list[int]
+) -> None:
+    async with asyncio.timeout(COPY_LIMIT), await connect(schema) as conn:
+        await query_unchecked(t"CREATE TABLE scripted (n int4); INSERT INTO scripted VALUES (1)").execute_script(conn)
+        with pytest.raises(InterfaceError, match="cannot COPY to the client"):
+            await query_unchecked(script).execute_script(conn)
+        assert await script_rows(conn) == kept
+
+
+@pytest.mark.asyncio
+async def test_a_failure_after_a_copy_to_the_client_is_the_error(schema: str) -> None:
+    async with asyncio.timeout(COPY_LIMIT), await connect(schema) as conn:
+        await query_unchecked(t"CREATE TABLE scripted (n int4)").execute_script(conn)
+        script = query_unchecked(t"INSERT INTO scripted VALUES (1); COPY scripted TO STDOUT; SELECT 1 / 0")
+        with pytest.raises(DatabaseError) as info:
+            await script.execute_script(conn)
+        assert info.value.sqlstate == "22012"
+        assert await script_rows(conn) == []
+
+
+@pytest.mark.asyncio
+async def test_a_copy_to_the_client_rolls_the_transaction_back(schema: str) -> None:
+    async with asyncio.timeout(COPY_LIMIT), Pool(schema, max_size=1) as pool:
+        await query_unchecked(t"CREATE TABLE scripted (n int4)").execute_script(pool)
+
+        async def copy() -> None:
+            async with pool.transaction() as tx:
+                script = query_unchecked(t"COPY scripted TO STDOUT; INSERT INTO scripted VALUES (1)")
+                await script.execute_script(tx)
+
+        with pytest.raises(InterfaceError, match="cannot COPY to the client"):
+            await copy()
+        assert await script_rows(pool) == []
+
+
+COPY_FROM_SCRIPTS: Final[tuple[Template, ...]] = (
+    t"COPY scripted FROM STDIN",
+    t"COPY scripted FROM STDIN; INSERT INTO scripted VALUES (2)",
+    t"INSERT INTO scripted VALUES (1); COPY scripted FROM STDIN",
+    t"COPY scripted TO STDOUT; COPY scripted FROM STDIN",
+)
+
+
+# the embedded proxy holds COPY FROM STDIN back and answers it itself, so only a server shows what happens
+@pytest.mark.asyncio
+@pytest.mark.server(needs="copy")
+@pytest.mark.parametrize("script", COPY_FROM_SCRIPTS)
+async def test_a_script_that_copies_from_the_client_breaks_the_connection(schema: str, script: Template) -> None:
+    async with asyncio.timeout(COPY_LIMIT), await connect(schema) as observer:
+        await query_unchecked(t"CREATE TABLE scripted (n int4)").execute(observer)
+        async with await connect(schema) as conn:
+            with pytest.raises(InterfaceError, match="cannot COPY from the client"):
+                await query_unchecked(script).execute_script(conn)
+            with pytest.raises(InterfaceError, match="broken"):
+                await script_rows(conn)
+        assert await script_rows(observer) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.server(needs="copy")
+@pytest.mark.parametrize("in_transaction", [False, True])
+async def test_a_pool_discards_a_connection_a_script_copied_into(schema: str, in_transaction: bool) -> None:  # ruff: ignore[boolean-type-hint-positional-argument]
+    async with asyncio.timeout(COPY_LIMIT), Pool(schema, max_size=1) as pool:
+        await query_unchecked(t"CREATE TABLE scripted (n int4)").execute(pool)
+        script = query_unchecked(t"COPY scripted FROM STDIN")
+
+        async def copy() -> None:
+            if in_transaction:
+                async with pool.transaction() as tx:
+                    await script.execute_script(tx)
+            else:
+                await script.execute_script(pool)
+
+        with pytest.raises(InterfaceError, match="cannot COPY from the client"):
+            await copy()
+        assert await script_rows(pool) == []

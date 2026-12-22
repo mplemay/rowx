@@ -65,5 +65,7 @@ the checker prepares one statement at a time and can't check a script.
 - **Errors.** The first failing statement stops the script and raises. No results are returned for the earlier
   statements. A connection outside a transaction stays usable, unless the script began one itself (PostgreSQL), which
   then needs a `ROLLBACK`. Inside `transaction()`, the transaction is rolled back, as after any failed statement.
+- **No `COPY` with the client.** On PostgreSQL, `COPY ... TO STDOUT` raises `InterfaceError` after the script has run,
+  and `COPY ... FROM STDIN` raises it and breaks the connection, which a pool discards.
 - **Cancellation and timeouts.** Cancelling the call stops the running statement and the rest of the script. A cancel
   that arrives after the script committed can't undo it. `statement_timeout` applies to each statement.

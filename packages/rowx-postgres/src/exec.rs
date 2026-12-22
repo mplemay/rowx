@@ -8,7 +8,7 @@ use rowx_core::state::State;
 use rowx_postgres::cancel::{self, Cancel, Hook};
 use rowx_postgres::conn::{may_open_transaction, opens_transaction};
 use rowx_postgres::error::Error;
-use rowx_postgres::exec::{self, Raw, Shape};
+use rowx_postgres::exec::{self, Raw, ScriptRun, Shape};
 use rowx_postgres::pool::{PgManager, is_stale_plan, reset_batches};
 use rowx_postgres::{Row, Type};
 use rowx_py_core::exec::watch;
@@ -298,12 +298,20 @@ pub async fn run_execute_script(
         if may_open_transaction(&sql) {
             state.mark_maybe_in_txn();
         }
-        let conn = inner.lock().await;
-        let result = match conn.client() {
+        let mut conn = inner.lock().await;
+        let run = match conn.client() {
             Ok(client) => exec::execute_script(client, &sql).await,
-            Err(e) => Err(e),
+            Err(e) => ScriptRun {
+                result: Err(e),
+                desynced: false,
+            },
         };
-        conn.settled(result)
+        if run.desynced {
+            conn.abandon();
+            state.mark_broken();
+            return run.result;
+        }
+        conn.settled(run.result)
     })
     .map_err(|e| PgError(e.into()))?;
     let counts = pending

@@ -230,6 +230,17 @@ impl Connection {
         Ok(())
     }
 
+    /// Gives up on a connection whose protocol state is unknown. The task is aborted, not awaited: a
+    /// graceful close waits for responses that may never come.
+    pub fn abandon(&mut self) {
+        self.broken.store(true, Ordering::Release);
+        self.cache.clear();
+        self.client = None;
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+
     // idempotent: the client drops first so the server sees a clean terminate, then the task is awaited
     pub async fn close(&mut self) {
         self.cache.clear();
