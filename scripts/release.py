@@ -79,7 +79,7 @@ class TagPlan:
 class ChangelogPlan:
     tag: str | None
     rewrite_top_date: bool
-    # the current release tag's commit; git-cliff stops there, so later commits stay out of the file
+    # the current release's tag or release commit; git-cliff stops there, so later commits stay out of the file
     through: str | None
 
 
@@ -181,9 +181,9 @@ def refresh_locks(root: Path) -> None:
         raise SystemExit(message)
 
 
-def changelog_plan(*, version: str, tag_commit: str | None) -> ChangelogPlan:
+def changelog_plan(*, version: str, tag_commit: str | None, release_commit: str | None = None) -> ChangelogPlan:
     if tag_commit is None:
-        return ChangelogPlan(tag=f"v{version}", rewrite_top_date=True, through=None)
+        return ChangelogPlan(tag=f"v{version}", rewrite_top_date=True, through=release_commit)
     return ChangelogPlan(tag=None, rewrite_top_date=False, through=tag_commit)
 
 
@@ -205,11 +205,13 @@ def render_changelog(root: Path, *, top_date: str | None = None) -> str:
         _require_day(top_date)
     _sync_changelog_tools()
     version = _project_version(root / "pyproject.toml")
-    plan = changelog_plan(version=version, tag_commit=_local_tag_commit(root, version))
+    tag_commit = _local_tag_commit(root, version)
+    release_commit = None if tag_commit is not None else _release_commit(root, version)
+    plan = changelog_plan(version=version, tag_commit=tag_commit, release_commit=release_commit)
     text = _git_cliff(root, plan.tag, through=plan.through)
     if plan.rewrite_top_date:
-        # a virtual --tag is dated with the clock; the tagged commit's noon UTC time is stable
-        day = top_date if top_date is not None else _committer_utc_day(root)
+        # a virtual --tag is dated with the clock; the release commit's time is stable
+        day = top_date if top_date is not None else _committer_utc_day(root, plan.through or "HEAD")
         text = replace_top_heading_date(text, day)
     return _format_changelog(text)
 
@@ -338,8 +340,32 @@ def _require_day(day: str) -> str:
     return day
 
 
-def _committer_utc_day(root: Path) -> str:
-    seconds = _git(root, "log", "-1", "--format=%ct").strip()
+def _release_commit(root: Path, version: str) -> str | None:
+    # None while bump renders: the new version is in the working tree but in no commit
+    if _version_at(root, "HEAD") != version:
+        return None
+    # a shallow boundary has no parents, so it would pass for the commit that set the version
+    if _git(root, "rev-parse", "--is-shallow-repository").strip() == "true":
+        message = f"cannot find the {version} release commit in a shallow clone; fetch the full history"
+        raise SystemExit(message)
+    commit = _git(root, "rev-parse", "HEAD").strip()
+    while True:
+        parents = _git(root, "rev-list", "--parents", "-n", "1", commit).split()[1:]
+        # any parent, not only the first: a release PR's merge commit holds the release commit on its second parent
+        earlier = next((parent for parent in parents if _version_at(root, parent) == version), None)
+        if earlier is None:
+            return commit
+        commit = earlier
+
+
+def _version_at(root: Path, commit: str) -> str | None:
+    if not _git(root, "ls-tree", "--name-only", commit, "--", "pyproject.toml").strip():
+        return None
+    return _project_version_text(_git(root, "show", f"{commit}:pyproject.toml"), f"{commit}:pyproject.toml")
+
+
+def _committer_utc_day(root: Path, commit: str) -> str:
+    seconds = _git(root, "log", "-1", "--format=%ct", commit).strip()
     try:
         instant = int(seconds)
     except ValueError:
@@ -401,7 +427,7 @@ def _git_cliff(root: Path, tag: str | None, *, through: str | None) -> str:
         ]
         if tag is not None:
             argv.extend(("--tag", tag))
-        elif through is not None:
+        if through is not None:
             argv.append(through)
         _run(argv, root)
         return output.read_text(encoding="utf-8")
