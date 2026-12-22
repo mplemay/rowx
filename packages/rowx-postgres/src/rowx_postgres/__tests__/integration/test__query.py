@@ -20,7 +20,14 @@ from pydantic import (
     model_validator,
 )
 from pydantic.dataclasses import dataclass as pydantic_dataclass
-from rowx_core.errors import DecodeError, InterfaceError, RowConstructError, RowNotFound, RowShapeError
+from rowx_core.errors import (
+    DatabaseError,
+    DecodeError,
+    InterfaceError,
+    RowConstructError,
+    RowNotFound,
+    RowShapeError,
+)
 from rowx_postgres import Connection, Cube, Interval, Money, Point, Pool, Range, connect
 
 from rowx import ConnectionBusyError, EncodeError, QueryResult, RowStream, query, query_unchecked
@@ -1180,3 +1187,101 @@ def test_query_unchecked_qualified_ident(schema: str) -> None:
             )
 
     assert asyncio.run(body()) > 0
+
+
+async def script_rows(conn: Executor) -> list[int]:
+    return await query[int](t"SELECT n FROM scripted ORDER BY n").all(conn)
+
+
+@pytest.mark.asyncio
+async def test_execute_script_returns_one_result_per_statement(schema: str) -> None:
+    async with await connect(schema) as conn:
+        script = query_unchecked(
+            t"CREATE TABLE scripted (n int4);"
+            t" INSERT INTO scripted VALUES (1), (2);;"
+            t" SELECT n FROM scripted; DELETE FROM scripted WHERE n = 2; -- done",
+        )
+        assert await script.execute_script(conn) == [QueryResult(rows_affected=count) for count in (0, 2, 2, 1)]
+        assert await script_rows(conn) == [1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("script", [t"", t"   ", t";;", t"-- nothing", t"/* nothing */;"])
+async def test_execute_script_of_no_statement_returns_no_result(schema: str, script: Template) -> None:
+    async with await connect(schema) as conn:
+        assert await query_unchecked(script).execute_script(conn) == []
+
+
+@pytest.mark.asyncio
+async def test_an_error_partway_through_a_script_rolls_all_of_it_back(schema: str) -> None:
+    async with await connect(schema) as conn:
+        await query_unchecked(t"CREATE TABLE scripted (n int4)").execute(conn)
+        script = query_unchecked(t"INSERT INTO scripted VALUES (1); SELECT 1 / 0; INSERT INTO scripted VALUES (2)")
+        with pytest.raises(DatabaseError) as info:
+            await script.execute_script(conn)
+        assert info.value.sqlstate == "22012"
+        assert await script_rows(conn) == []
+
+
+@pytest.mark.asyncio
+async def test_execute_script_rejects_an_interpolated_value(schema: str) -> None:
+    async with await connect(schema) as conn:
+        await query_unchecked(t"CREATE TABLE scripted (n int4)").execute(conn)
+        value = 1
+        with pytest.raises(InterfaceError, match="no interpolated values"):
+            await query_unchecked(t"INSERT INTO scripted VALUES ({value})").execute_script(conn)
+        assert await script_rows(conn) == []
+
+
+@pytest.mark.asyncio
+async def test_execute_script_inside_a_transaction(schema: str) -> None:
+    async with await connect(schema) as conn:
+        await query_unchecked(t"CREATE TABLE scripted (n int4)").execute(conn)
+        async with conn.transaction() as tx:
+            await query_unchecked(t"INSERT INTO scripted VALUES (1); INSERT INTO scripted VALUES (2)").execute_script(
+                tx
+            )
+            await tx.rollback()
+        assert await script_rows(conn) == []
+
+        async def swallow() -> None:
+            async with conn.transaction() as tx:
+                with pytest.raises(DatabaseError):
+                    await query_unchecked(t"INSERT INTO scripted VALUES (1); SELECT 1 / 0").execute_script(tx)
+
+        with pytest.raises(InterfaceError, match="swallowed"):
+            await swallow()
+        async with conn.transaction() as tx:
+            await query_unchecked(t"INSERT INTO scripted VALUES (3)").execute_script(tx)
+        assert await script_rows(conn) == [3]
+
+
+@pytest.mark.asyncio
+async def test_a_pool_rolls_back_a_transaction_a_script_left_open(schema: str) -> None:
+    async with Pool(schema, max_size=1) as pool:
+        await query_unchecked(t"CREATE TABLE scripted (n int4)").execute_script(pool)
+        await query_unchecked(t"SELECT 1; BEGIN; INSERT INTO scripted VALUES (1)").execute_script(pool)
+        assert await script_rows(pool) == []
+        with pytest.raises(DatabaseError):
+            await query_unchecked(t"BEGIN; SELECT 1 / 0").execute_script(pool)
+        assert await script_rows(pool) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.timing
+async def test_cancelling_a_script_keeps_nothing(schema: str) -> None:
+    async with await connect(schema) as conn, await connect(schema) as observer:
+        await query_unchecked(t"CREATE TABLE scripted (n int4)").execute(conn)
+        script = query_unchecked(t"INSERT INTO scripted VALUES (1); SELECT pg_sleep(30)")
+        task = asyncio.create_task(script.execute_script(conn))
+        running = query_unchecked[int](
+            t"SELECT count(*)::int4 FROM pg_stat_activity"
+            t" WHERE wait_event = 'PgSleep' AND query LIKE 'INSERT INTO scripted%'",
+        )
+        async with asyncio.timeout(30):
+            while await running.one(observer) == 0:  # ruff: ignore[async-busy-wait]
+                await asyncio.sleep(0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert await script_rows(conn) == []

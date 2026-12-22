@@ -5,8 +5,9 @@ use futures_util::{FutureExt, TryStreamExt, pin_mut};
 pub use rowx_core::row_shape::Shape;
 use rowx_core::row_shape::{Mapping, check_nulls, check_shape, column_mask};
 use tokio_postgres::types::{FromSql, IsNull, ToSql, Type, to_sql_checked};
-use tokio_postgres::{Client, Column, Row, RowStream, Statement};
+use tokio_postgres::{Client, Column, Row, RowStream, SimpleQueryMessage, Statement};
 
+use crate::conn::is_blank;
 use crate::describe;
 use crate::error::Error;
 use crate::stmt_cache::StmtCache;
@@ -514,4 +515,27 @@ async fn execute_once(
     let (stmt, _) = prepare(client, cache, sql).await?;
     let params = encode.encode(stmt.params())?;
     Ok(client.execute_raw(&stmt, &params).await?)
+}
+
+/// Runs every statement of `sql` in one simple `Query` and returns the count each one reported.
+///
+/// Rows are discarded. The server runs the statements as one implicit transaction unless the text itself
+/// holds transaction control, and stops at the first error.
+///
+/// # Errors
+/// `Db`/`Interface` for driver failures, from whichever statement failed.
+pub async fn execute_script(client: &Client, sql: &str) -> Result<Vec<u64>, Error> {
+    // the server answers a blank script as it does one statement that changed nothing
+    if is_blank(sql) {
+        return Ok(Vec::new());
+    }
+    let stream = client.simple_query_raw(sql).await?;
+    pin_mut!(stream);
+    let mut counts = Vec::new();
+    while let Some(message) = stream.try_next().await? {
+        if let SimpleQueryMessage::CommandComplete(count) = message {
+            counts.push(count);
+        }
+    }
+    Ok(counts)
 }

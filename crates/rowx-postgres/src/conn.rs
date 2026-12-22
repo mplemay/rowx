@@ -293,27 +293,32 @@ pub fn rollback_to_savepoint_sql(n: u32) -> String {
     format!("ROLLBACK TO SAVEPOINT rowx_sp_{n}")
 }
 
+// `sql` from its first token that is not whitespace, a comment or an empty statement (`;`); `None` for an
+// unterminated block comment, which the server rejects
+fn first_code(sql: &str) -> Option<&str> {
+    // Postgres whitespace is ASCII only, and any other character starts a token
+    let space = |c: char| c.is_ascii_whitespace() || c == '\x0b';
+    let mut rest = sql.trim_start_matches(space);
+    loop {
+        if let Some(after) = rest.strip_prefix(';') {
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("--") {
+            // the server ends a line comment at `\r` as well as `\n`
+            rest = after.split_once(['\n', '\r']).map_or("", |(_, tail)| tail);
+        } else if let Some(after) = rest.strip_prefix("/*") {
+            rest = skip_block_comment(after)?;
+        } else {
+            return Some(rest);
+        }
+        rest = rest.trim_start_matches(space);
+    }
+}
+
 /// Whether `sql` opens a transaction or savepoint by hand, judged from its first keyword.
 #[must_use]
 pub fn opens_transaction(sql: &str) -> bool {
-    let mut rest = sql.trim_start();
-    // leading comments and empty statements (`;`) do not change the statement
-    loop {
-        if let Some(after) = rest.strip_prefix(';') {
-            rest = after.trim_start();
-        } else if let Some(after) = rest.strip_prefix("--") {
-            // the server ends a line comment at `\r` as well as `\n`
-            rest = after
-                .split_once(['\n', '\r'])
-                .map_or("", |(_, tail)| tail)
-                .trim_start();
-        } else if let Some(after) = rest.strip_prefix("/*") {
-            rest = skip_block_comment(after).trim_start();
-        } else {
-            break;
-        }
-    }
-    let word: String = rest
+    let word: String = first_code(sql)
+        .unwrap_or_default()
         .chars()
         .take_while(char::is_ascii_alphabetic)
         .collect::<String>()
@@ -321,8 +326,29 @@ pub fn opens_transaction(sql: &str) -> bool {
     matches!(word.as_str(), "BEGIN" | "START" | "SAVEPOINT")
 }
 
+/// Whether `sql` holds no statement at all.
+#[must_use]
+pub fn is_blank(sql: &str) -> bool {
+    first_code(sql) == Some("")
+}
+
+/// Whether any statement of a script may open a transaction.
+///
+/// This only looks for the keywords, so a match inside a literal or a function body counts too; the
+/// cost of that is a `ROLLBACK` the server ignores.
+#[must_use]
+pub fn may_open_transaction(script: &str) -> bool {
+    script
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .any(|word| {
+            ["BEGIN", "START", "SAVEPOINT"]
+                .iter()
+                .any(|keyword| word.eq_ignore_ascii_case(keyword))
+        })
+}
+
 // block comments nest in Postgres; `after` starts just past the opening `/*`
-fn skip_block_comment(after: &str) -> &str {
+fn skip_block_comment(after: &str) -> Option<&str> {
     let mut depth = 1_usize;
     let mut rest = after;
     while depth > 0 {
@@ -335,15 +361,18 @@ fn skip_block_comment(after: &str) -> &str {
                 depth -= 1;
                 rest = &rest[close + 2..];
             }
-            _ => return "",
+            _ => return None,
         }
     }
-    rest
+    Some(rest)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Taint, begin_sql, opens_transaction, release_savepoint_sql, savepoint_sql};
+    use super::{
+        Taint, begin_sql, is_blank, may_open_transaction, opens_transaction, release_savepoint_sql,
+        savepoint_sql,
+    };
     use crate::error::Drift;
 
     fn observed(taint: &Taint, encoding: &str, strings: &str) {
@@ -468,6 +497,37 @@ mod tests {
             ";-- BEGIN\nSELECT 1",
         ] {
             assert!(!opens_transaction(sql), "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_blank_script_holds_no_statement() {
+        for sql in [
+            "",
+            " \n\t",
+            ";;",
+            "-- note",
+            "/* a /* b */ c */ ;",
+            "; -- x\n ;",
+        ] {
+            assert!(is_blank(sql), "{sql:?}");
+        }
+        for sql in ["SELECT 1", ";SELECT 1", "/* open", "/* a /* b */", "\u{a0}"] {
+            assert!(!is_blank(sql), "{sql:?}");
+        }
+    }
+
+    #[test]
+    fn a_script_that_names_a_transaction_keyword_may_open_one() {
+        for sql in [
+            "SELECT 1; BEGIN",
+            "select 1;start transaction",
+            "x; SAVEPOINT a",
+        ] {
+            assert!(may_open_transaction(sql), "{sql}");
+        }
+        for sql in ["SELECT 1; COMMIT", "SELECT begin_at, restart FROM t", ""] {
+            assert!(!may_open_transaction(sql), "{sql}");
         }
     }
 }

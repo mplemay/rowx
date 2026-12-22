@@ -6,7 +6,7 @@ import pytest_asyncio
 from rowx_core.errors import DatabaseError, InterfaceError, PoolTimeoutError
 from rowx_sqlite import ConnectOptions, Pool
 
-from rowx import query
+from rowx import query, query_unchecked
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
@@ -509,3 +509,18 @@ async def test_hooks_run_for_every_lease(tmp_path: Path) -> None:
         assert calls == ["init", "setup", "reset", "setup", "reset", "setup", "reset"]
     finally:
         await pool.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hooked", [False, True])
+async def test_a_pool_runs_a_script_and_takes_its_connection_back(tmp_path: Path, hooked: bool) -> None:  # ruff: ignore[boolean-type-hint-positional-argument]
+    async def setup(_: Connection) -> None:
+        pass
+
+    path = str(tmp_path / "script.db")
+    async with Pool(ConnectOptions(path=path, mode="rwc"), max_size=1, setup=setup if hooked else None) as pool:
+        script = query_unchecked(t"CREATE TABLE t (n INTEGER); INSERT INTO t VALUES (1), (2)")
+        assert [result.rows_affected for result in await script.execute_script(pool)] == [0, 2]
+        with pytest.raises(DatabaseError):
+            await query_unchecked(t"DELETE FROM t; DELETE FROM missing").execute_script(pool)
+        assert await query[int](t"SELECT count(*) FROM t").one(pool) == 2

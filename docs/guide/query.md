@@ -47,3 +47,23 @@ describe its SQL, and it still resolves `T`.
 In `query_unchecked`, a nested `Template` is flattened and its values stay bound, and `{name:ident}` emits a quoted
 identifier (a `str`, or a `tuple[str, ...]` joined with dots). There is no raw-SQL escape. Allowlist the name first
 ([Identifiers](security.md#identifiers)).
+
+## Scripts
+
+`query_unchecked(t"...; ...").execute_script(conn)` runs several statements and returns a `list[QueryResult]`, one for
+each statement, in order. A script with no statement in it returns an empty list. `query` has no such method, because
+the checker prepares one statement at a time and can't check a script.
+
+- **No parameters.** A value interpolated into a script is `InterfaceError` before anything is sent. It is never
+  written into the SQL. `{name:ident}` still works.
+- **No rows.** On PostgreSQL the rows are discarded and `rows_affected` is the count the server reported. On SQLite a
+  statement that returns rows is `InterfaceError`, as it is for `execute`.
+- **Atomic.** On PostgreSQL the server runs the script as one implicit transaction. Transaction control in the script
+  (`BEGIN`, `COMMIT`) changes that, and a statement such as `VACUUM` can only be a script's sole statement. On SQLite
+  the script runs in a transaction of its own, or a savepoint inside yours, and transaction control, savepoints and
+  `VACUUM` are refused. `PRAGMA foreign_keys` has no effect inside a transaction, so set it with `execute`.
+- **Errors.** The first failing statement stops the script and raises. No results are returned for the earlier
+  statements. A connection outside a transaction stays usable, unless the script began one itself (PostgreSQL), which
+  then needs a `ROLLBACK`. Inside `transaction()`, the transaction is rolled back, as after any failed statement.
+- **Cancellation and timeouts.** Cancelling the call stops the running statement and the rest of the script. A cancel
+  that arrives after the script committed can't undo it. `statement_timeout` applies to each statement.

@@ -1582,3 +1582,28 @@ def test_no_instance_socket_directory_or_temp_root_survives_an_exit(
     if code == 2:
         assert needle in out_file.read_text(encoding="utf-8")
     assert list(private_tmp.iterdir()) == []
+
+
+def test_an_unchecked_script_is_left_alone_and_a_checked_one_is_rejected(
+    schema: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    unchecked = _write(
+        tmp_path,
+        "unchecked.py",
+        """\
+from rowx import query_unchecked
+
+
+async def run(conn) -> None:
+    await query_unchecked(t"CREATE TABLE made (n int); INSERT INTO made VALUES (1)").execute_script(conn)
+""",
+    )
+    assert _run(capsys, str(unchecked), "--database-url", schema) == (0, "", "")
+    checked = _write(
+        tmp_path,
+        "checked.py",
+        'from rowx import query\nquery(t"DELETE FROM users; DELETE FROM users")\n',
+    )
+    code, out, _ = _run(capsys, str(checked), "--database-url", schema)
+    assert code == 1
+    assert "error[sql-error]" in out

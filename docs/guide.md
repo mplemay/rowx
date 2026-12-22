@@ -43,7 +43,7 @@ Each case is pinned in [known limits](known-limits.md). The short index:
   decodes to `None`.
 - **One operation per connection.** There is no pipelining yet. An open `fetch` stream holds the connection until it
   ends (on a pool, until it releases the lease).
-- **No multi-statement execution** and **no command tag** in `QueryResult`. See [known-limits.md](known-limits.md).
+- **Scripts return counts only**, and `QueryResult` has **no command tag**. See [known-limits.md](known-limits.md).
 - **Cancellation.** A cancelled statement inside a transaction aborts it (25P02), and a future cancelled during prepare
   can leak a named server statement until the connection closes.
 - **Schema changes.** If the schema changes inside a transaction, a retried statement can fail with 25P02. `ROLLBACK`
