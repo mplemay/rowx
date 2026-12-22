@@ -183,6 +183,8 @@ class RowType:
     fields: tuple[NamedField, ...] = ()
     # the first alias followed while resolving, for the "alias defined at" note
     alias: AliasSite | None = None
+    # a tuple row written as `tuple[...]` at the call, so its arguments are the elements, position for position
+    direct: bool = False
 
 
 @dataclass(slots=True, kw_only=True, frozen=True)
@@ -289,6 +291,8 @@ type _Value = _External | _ModuleRef | _Alias | _Class | _TypeVar
 @dataclass(slots=True, frozen=True)
 class _Tuple:
     elems: tuple[Elem, ...]
+    # the slice of the `tuple[...]` that was evaluated, to tell the row type as written from one an alias expands to
+    slice_: ast.expr = field(compare=False)
 
 
 # a type parameter of a generic alias or class; `default` is its PEP 696 default, read in `module`, and `key` is what an
@@ -1339,7 +1343,7 @@ class _Resolver:
                 return self._eval_hstore(elts, module, chain)
             case "builtins.tuple" if elts:
                 elems = tuple(_to_elem(self._eval(element, module, chain), allow_none=True) for element in elts)
-                return _Node((_Tuple(elems),), none=False)
+                return _Node((_Tuple(elems, slice_),), none=False)
         return None
 
     def _eval_hstore(self, elts: list[ast.expr], module: _Module, chain: tuple[tuple[Path, str], ...]) -> _Node:
@@ -2465,14 +2469,15 @@ class _Resolver:
                 raise _invalid(msg, help_="use .optional()")
             return self._named_row(member.klass, member.site)
         if isinstance(member, _Tuple):
-            return self._tuple_row(node, member)
+            return self._tuple_row(node, member, call.row_type)
         return RowType(kind="scalar", elements=(_to_elem(node, allow_none=False),), alias=self.alias)
 
-    def _tuple_row(self, node: _Node, member: _Tuple) -> RowType:
+    def _tuple_row(self, node: _Node, member: _Tuple, written: ast.expr) -> RowType:
         if node.none:
             msg = "a tuple can't be combined with `None`"
             raise _invalid(msg)
-        return RowType(kind="tuple", elements=member.elems, alias=self.alias)
+        direct = isinstance(written, ast.Subscript) and written.slice is member.slice_
+        return RowType(kind="tuple", elements=member.elems, alias=self.alias, direct=direct)
 
 
 def resolve_row_type(

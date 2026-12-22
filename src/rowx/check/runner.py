@@ -358,11 +358,8 @@ async def describe_all(
 
 def _element_spans(site: _Site) -> tuple[Span, ...] | None:
     node, row_type = site.call.row_type, site.row_type
-    if row_type is None or row_type.kind != "tuple" or not isinstance(node, ast.Subscript):
-        return None
-    if not isinstance(node.value, ast.Name | ast.Attribute):
-        return None
-    if getattr(node.value, "id", getattr(node.value, "attr", "")) not in {"tuple", "Tuple"}:
+    # the resolver decides: a subscript spelled `tuple` may be an alias whose arguments are in another order
+    if row_type is None or not row_type.direct or not isinstance(node, ast.Subscript):
         return None
     elements = node.slice.elts if isinstance(node.slice, ast.Tuple) else [node.slice]
     if len(elements) != len(row_type.elements):

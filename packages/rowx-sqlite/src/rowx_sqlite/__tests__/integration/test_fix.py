@@ -185,3 +185,85 @@ def test_a_file_outside_the_project_is_not_written(
     assert "nullability-mismatch" in out
     assert "it is outside the project" in err
     assert path.read_text(encoding="utf-8") == source
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        "type Tuple[A, B] = tuple[B, A]",
+        "import builtins\ntype tuple[A, B] = builtins.tuple[B, A]\nTuple = tuple",
+    ],
+)
+def test_an_alias_that_reorders_its_arguments_is_not_rewritten(project: CheckProject, header: str) -> None:
+    # `Tuple[int, str]` is `tuple[str, int]`, so the first argument is not the first column
+    source = _source(header, 'query[Tuple[int, str]](t"SELECT email, age FROM users")')
+    path = project.write(source)
+    code, out, err = project.check("--fix")
+    assert code == 1
+    assert "error[nullability-mismatch]" in out
+    assert "^ element" not in out
+    assert "files changed: 0" in err
+    assert path.read_text(encoding="utf-8") == source
+
+
+@pytest.mark.parametrize(
+    ("header", "query"),
+    [
+        (
+            "import builtins\ntype tuple[A, B] = builtins.tuple[B, A]",
+            'query[tuple[int, str]](t"SELECT email, age FROM users")',
+        ),
+        (
+            "from typing import NamedTuple\nclass tuple(NamedTuple):\n    email: str\n    age: int",
+            'query[tuple](t"SELECT email, age FROM users")',
+        ),
+    ],
+)
+def test_a_local_tuple_is_not_the_builtin(project: CheckProject, header: str, query: str) -> None:
+    source = _source(header, query)
+    path = project.write(source)
+    code, _, err = project.check("--fix")
+    assert code == 1
+    assert "files changed: 0" in err
+    assert path.read_text(encoding="utf-8") == source
+
+
+@pytest.mark.parametrize(
+    ("header", "before", "after"),
+    [
+        (
+            "import builtins",
+            'query[builtins.tuple[str, int]](t"SELECT email, age FROM users")',
+            'query[builtins.tuple[str | None, int]](t"SELECT email, age FROM users")',
+        ),
+        (
+            "Pair = tuple",
+            'query[Pair[str, int]](t"SELECT email, age FROM users")',
+            'query[Pair[str | None, int]](t"SELECT email, age FROM users")',
+        ),
+    ],
+)
+def test_another_name_for_the_builtin_tuple_is_rewritten(
+    project: CheckProject, header: str, before: str, after: str
+) -> None:
+    path = project.write(_source(header, before))
+    assert project.check("--fix")[0] == 0
+    assert path.read_text(encoding="utf-8") == _source(header, after)
+
+
+@pytest.mark.parametrize(
+    ("header", "query"),
+    [
+        ("import typing", 'query[typing.Tuple[str, int]](t"SELECT email, age FROM users")'),
+        ("from typing import Tuple", 'query[Tuple[str, int]](t"SELECT email, age FROM users")'),
+        ("from typing import Tuple as T", 'query[T[str, int]](t"SELECT email, age FROM users")'),
+    ],
+)
+def test_typing_tuple_is_not_a_row_type_and_is_left_alone(project: CheckProject, header: str, query: str) -> None:
+    source = _source(header, query)
+    path = project.write(source)
+    code, out, err = project.check("--fix")
+    assert code == 1
+    assert "error[invalid-row-type]" in out
+    assert "files changed: 0" in err
+    assert path.read_text(encoding="utf-8") == source
