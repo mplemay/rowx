@@ -637,6 +637,32 @@ NAMED_ROWS: Final[list[Row]] = [
             "Annotated[int, Field(alias='B', default=1)] = field()",
         )
     ],
+    # `init=False` leaves the parent's field out of the row, but its merged `default` still replaces the class attribute
+    *[
+        (
+            (
+                f"@pydantic.dataclasses.dataclass\nclass P:\n    a: int\n    b: {annotated}\n"
+                "@pydantic.dataclasses.dataclass\nclass T(P):\n    b: int"
+            ),
+            validator(f("a"), f("b", required=False)),
+            "ok",
+        )
+        for annotated in (
+            "int = Field(default=1, init=False)",
+            "Annotated[int, Field(init=False, default=1)]",
+            "Annotated[int, Field(default=1)] = Field(init=False)",
+        )
+    ],
+    # pydantic skips a `field(init=False)` without a default, so its `Annotated` default is not taken over
+    (
+        (
+            "@pydantic.dataclasses.dataclass\nclass P:\n    a: int\n"
+            "    b: Annotated[int, Field(default=1)] = field(init=False)\n"
+            "@pydantic.dataclasses.dataclass\nclass T(P):\n    b: int"
+        ),
+        validator(f("a"), f("b")),
+        "ok",
+    ),
     # the dataclass module matches an annotation's text, so a doubly quoted one is neither a `ClassVar` nor `KW_ONLY`
     ("CV = ClassVar[int]\n@dataclass\nclass T:\n    a: int\n    b: \"'CV'\"", "InterfaceError", REJECTED),
     ("K = KW_ONLY\n@dataclass\nclass T:\n    a: int\n    _: \"'K'\"\n    b: int", "InterfaceError", REJECTED),

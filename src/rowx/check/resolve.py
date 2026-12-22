@@ -376,6 +376,8 @@ class _Source:
     pydantic: _PydField | None = None
     # a pydantic field only: a `default` keyword, in the value or in `Annotated`
     keyword_default: bool = False
+    # a pydantic dataclass field with `init=False`, which the row leaves out
+    excluded: bool = False
     # the class that declares the field, whose type parameters its annotation names
     owner: _Class | None = None
 
@@ -1898,15 +1900,29 @@ class _Resolver:
             else:
                 value = (hit.value, hit.module)
         source = self._pydantic_source(stmt, key, klass, value, dataclass=True)
-        if source is None:
-            return None
         # pydantic sets a missing or `Field(...)` class attribute to the merged `default`, which a redeclaring subclass
         # then takes in place of the `Field(...)` and its alias
-        if source.keyword_default and (value is None or self._is_field_call(*value)):
+        if source.keyword_default and (
+            value is None or (self._is_field_call(*value) and not self._is_stdlib_init_false(*value))
+        ):
             info.plain_defaults.add(key)
+        if source.excluded:
+            return None
         if inherited_default:
             source.default = True
         return source
+
+    # pydantic skips a `dataclasses.field(init=False)` without a default before it touches the class attribute; one
+    # with a default is already that plain attribute
+    def _is_stdlib_init_false(self, expr: ast.expr, module: _Module) -> bool:
+        return (
+            isinstance(expr, ast.Call)
+            and self._external_name(expr.func, module) == "dataclasses.field"
+            and any(
+                keyword.arg == "init" and isinstance(keyword.value, ast.Constant) and keyword.value.value is False
+                for keyword in expr.keywords
+            )
+        )
 
     # a field with no value in the body takes its default from the first class attribute of that name in the MRO
     def _dataclass_field(
@@ -2002,7 +2018,7 @@ class _Resolver:
             return _PydField(reason=f"field `{key}` has an alias that isn't a literal string")
         return _PydField()
 
-    # `value` is the field's value and the module it is read in; None for an annotation alone. The result is None for a pydantic dataclass field with `init=False`.
+    # `value` is the field's value and the module it is read in; None for an annotation alone.
     def _pydantic_source(
         self,
         stmt: ast.AnnAssign,
@@ -2011,7 +2027,7 @@ class _Resolver:
         value: tuple[ast.expr, _Module] | None,
         *,
         dataclass: bool,
-    ) -> _Source | None:
+    ) -> _Source:
         kwargs: dict[str, ast.expr] = {}
         for call in self._field_metadata(stmt.annotation, owner.module):
             self._field_keywords(kwargs, call, owner)
@@ -2028,16 +2044,17 @@ class _Resolver:
             else:
                 plain = True
         # only a pydantic dataclass ignores a field with `init=False`; a model still takes it as an ordinary field
+        excluded = False
         if dataclass and (init := kwargs.get("init")) is not None:
             if not (isinstance(init, ast.Constant) and isinstance(init.value, bool)):
                 msg = f"the `init` of a `Field(...)` in `{owner.name}` isn't a literal"
                 raise _unresolved(msg)
-            if not init.value:
-                return None
+            excluded = not init.value
         # `Field()` and `Field(...)` stay required
         has_default = plain or "default" in kwargs or "default_factory" in kwargs
         source = self._source(stmt, key, owner, default=has_default)
         source.keyword_default = "default" in kwargs
+        source.excluded = excluded
         source.pydantic = self._alias(kwargs, key, owner)
         return source
 
@@ -2071,7 +2088,7 @@ class _Resolver:
             value = (stmt.value, member.module) if stmt.value is not None else None
             source = self._pydantic_source(stmt, key, member, value, dataclass=False)
             # a non-model base's class attribute is the default of a field with no value of its own
-            if source is not None and value is None and any(key in attrs for attrs in plain):
+            if value is None and any(key in attrs for attrs in plain):
                 source.default = True
             info.fields[key] = source
 
