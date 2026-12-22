@@ -1370,5 +1370,6 @@ def test_a_bad_fixture_fails_its_test_with_the_file_and_the_test(plugin_project:
     result.assert_outcomes(passed=1, errors=2)
     broken = plugin_project.pytester.path / "fixtures" / "broken.sql"
     absent = plugin_project.pytester.path / "fixtures" / "absent.sql"
-    result.stdout.fnmatch_lines([f"*rowx: test_failing.py::test_broken: the SQL fixture {broken} failed: *nowhere*"])
+    # without the `rowx: ` prefix, which is masked when it is also the server's password
+    result.stdout.fnmatch_lines([f"*: test_failing.py::test_broken: the SQL fixture {broken} failed: *nowhere*"])
     result.stdout.fnmatch_lines([f"*rowx: test_failing.py::test_absent: no SQL fixture file {absent}*"])
