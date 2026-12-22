@@ -12,7 +12,7 @@ use rowx_postgres::cancel::{Cancel, PgBackend};
 use rowx_postgres::conn::Connection;
 use rowx_postgres::dsn::ConnectOptions;
 use rowx_postgres::error::Error;
-use rowx_postgres::exec::{Encode, Param};
+use rowx_postgres::exec::{Encode, Param, Shape};
 use rowx_postgres::pipeline::{Call, Pipeline};
 use tokio::runtime::Handle;
 use tokio::sync::Mutex;
@@ -159,6 +159,47 @@ async fn a_statement_abandoned_before_it_is_sent_never_runs() -> TestResult {
     assert_eq!(third.wait().await?, 3);
     assert!(pipeline.finish().await);
     assert!(!server.has_cancel());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_statement_abandoned_while_it_is_prepared_never_runs() -> TestResult {
+    let (mut server, _cancel, pipeline) = open().await?;
+    let executed = execute(&pipeline, "executed")?;
+    assert_eq!(server.request()?, "PD");
+    drop(executed);
+    let fetched = pipeline.submit(|session| async move {
+        session
+            .fetch("fetched", &Shape::default(), no_params())
+            .await
+    })?;
+    let waited = execute(&pipeline, "waited")?;
+    server.prepared()?;
+    // not the execution of the first, but the prepare of the second
+    assert_eq!(server.request()?, "PD");
+    drop(fetched);
+    server.prepared()?;
+    sent(&mut server)?;
+    server.completed(3)?;
+    assert_eq!(waited.wait().await?, 3);
+    assert!(pipeline.finish().await);
+    assert!(!server.has_cancel());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_statement_being_prepared_when_the_pipeline_is_torn_down_never_runs() -> TestResult {
+    let (mut server, cancel, pipeline) = open().await?;
+    let running = execute(&pipeline, "running")?;
+    assert_eq!(server.request()?, "PD");
+    pipeline.teardown_handle().run();
+    server.prepared()?;
+    assert!(running.wait().await.is_err());
+    pipeline.finish().await;
+    assert_eq!(cancel.state.phase(), Phase::Idle);
+    // the client hangs up without having sent the execution
+    drop((cancel, pipeline));
+    assert!(server.request().is_err());
     Ok(())
 }
 

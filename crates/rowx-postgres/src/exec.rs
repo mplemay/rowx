@@ -369,6 +369,9 @@ async fn bind(
 /// cache.
 pub(crate) type Response<'a, T> = Pin<Box<dyn Future<Output = Result<T, Error>> + Send + 'a>>;
 
+/// Says at the last moment whether a prepared statement may still be sent.
+pub(crate) type MaySend<'a> = dyn Fn() -> Result<(), Error> + Sync + 'a;
+
 // tokio-postgres queues a request on the first poll of its future, so polling once here puts the
 // statements on the wire in the order they are sent through this function
 async fn dispatch<'a, T: Send + 'a>(
@@ -388,8 +391,10 @@ pub(crate) async fn send_fetch<'a>(
     sql: &str,
     shape: &'a Shape<'_>,
     encode: &impl Encode,
+    may_send: &MaySend<'_>,
 ) -> Result<Response<'a, Fetched>, Error> {
     let (stmt, mapping, params) = bind(&client, cache, sql, shape, encode).await?;
+    may_send()?;
     let sent = dispatch(async move {
         let stream = client.query_raw(&stmt, &params).await?;
         // the handle is not needed to read, and it would hold up a close
@@ -409,9 +414,11 @@ pub(crate) async fn send_execute(
     cache: &mut StmtCache<Statement>,
     sql: &str,
     encode: &impl Encode,
+    may_send: &MaySend<'_>,
 ) -> Result<Response<'static, u64>, Error> {
     let (stmt, _) = prepare(&client, cache, sql).await?;
     let params = encode.encode(stmt.params())?;
+    may_send()?;
     Ok(dispatch(async move { Ok(client.execute_raw(&stmt, &params).await?) }).await)
 }
 

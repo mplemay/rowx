@@ -17,7 +17,7 @@ use tokio::sync::{oneshot, watch};
 use crate::cancel::Cancel;
 use crate::conn::{changes_session, is_copy, opens_transaction};
 use crate::error::Error;
-use crate::exec::{self, Encode, Fetched, Response, Retrier, Shape};
+use crate::exec::{self, Encode, Fetched, MaySend, Response, Retrier, Shape};
 use crate::stmt_cache::StmtCache;
 use tokio_postgres::{Client, Statement};
 
@@ -149,6 +149,7 @@ trait Request: Sync {
         client: Arc<Client>,
         cache: &mut StmtCache<Statement>,
         sql: &str,
+        may_send: &MaySend<'_>,
     ) -> impl Future<Output = Result<Response<'_, Self::Output>, Error>> + Send;
 }
 
@@ -165,8 +166,9 @@ impl<E: Encode> Request for Fetch<'_, E> {
         client: Arc<Client>,
         cache: &mut StmtCache<Statement>,
         sql: &str,
+        may_send: &MaySend<'_>,
     ) -> Result<Response<'_, Fetched>, Error> {
-        exec::send_fetch(client, cache, sql, self.shape, &self.encode).await
+        exec::send_fetch(client, cache, sql, self.shape, &self.encode, may_send).await
     }
 }
 
@@ -180,8 +182,9 @@ impl<E: Encode> Request for Execute<E> {
         client: Arc<Client>,
         cache: &mut StmtCache<Statement>,
         sql: &str,
+        may_send: &MaySend<'_>,
     ) -> Result<Response<'_, u64>, Error> {
-        exec::send_execute(client, cache, sql, &self.0).await
+        exec::send_execute(client, cache, sql, &self.0, may_send).await
     }
 }
 
@@ -195,6 +198,19 @@ pub struct Session {
     turn: Option<oneshot::Sender<()>>,
 }
 
+// refuses a statement that nobody waits for any more, or whose pipeline or connection is gone
+fn may_send(cancel: &Cancel, entry: &Entry) -> Result<(), Error> {
+    if cancel.state.is_closed() {
+        return Err(CoreError::Closed.into());
+    }
+    if entry.abandoned.load(Ordering::Acquire) || entry.scope.borrow().stage == Stage::Torn {
+        return Err(Error::Interface(
+            "the pipeline was shut down before the statement was sent".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 impl Session {
     // waits for the turn to send, and refuses what must not be sent
     async fn enter(&mut self, sql: &str) -> Result<(), Error> {
@@ -202,16 +218,7 @@ impl Session {
             // nothing is ever sent on it: it resolves when the sender is dropped
             let _ = previous.await;
         }
-        if self.cancel.state.is_closed() {
-            return Err(CoreError::Closed.into());
-        }
-        if self.entry.abandoned.load(Ordering::Acquire)
-            || self.entry.scope.borrow().stage == Stage::Torn
-        {
-            return Err(Error::Interface(
-                "the pipeline was shut down before the statement was sent".to_owned(),
-            ));
-        }
+        may_send(&self.cancel, &self.entry)?;
         // the server would read the statements behind a COPY as its data, and every later response
         // would reach the wrong caller
         if is_copy(sql) {
@@ -233,7 +240,9 @@ impl Session {
             let mut conn = self.cancel.backend.conn.lock().await;
             let parts = conn.shared_parts()?;
             let taint = parts.taint;
-            let response = request.send(parts.client, parts.cache, sql).await;
+            // asked again after the prepare, during which the caller may have gone
+            let still = || may_send(&self.cancel, &self.entry);
+            let response = request.send(parts.client, parts.cache, sql, &still).await;
             // the connection is free while the server answers, for the next statement to send
             drop(conn);
             if !barrier {
