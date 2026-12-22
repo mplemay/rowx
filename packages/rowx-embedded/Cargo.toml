@@ -16,7 +16,7 @@ test = false
 doctest = false
 
 [dependencies]
-pyo3 = { version = "0.28", features = ["abi3-py314"] }
+pyo3 = { version = "0.29", features = ["abi3-py314"] }
 rowx-embedded-host = { path = "crates/rowx-embedded-host" }
 thiserror = "2"
 
