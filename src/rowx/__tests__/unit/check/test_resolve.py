@@ -293,6 +293,49 @@ def test_an_unreadable_source_is_reported(tmp_path: Path, monkeypatch: pytest.Mo
     assert failure(resolve(tmp_path, "from acme import User")).startswith("`acme` can't be read or parsed: ")
 
 
+def broken_package(tmp_path: Path, package: str, imports: str = "from acme.sub.rows import User") -> tuple[str, str]:
+    files = {"acme/__init__.py": "", "acme/sub/__init__.py": "", "acme/sub/rows.py": row()}
+    tree(tmp_path / "vendor", files)
+    init = tmp_path / "vendor" / package.replace(".", "/") / "__init__.py"
+    expected = f"`{package}` can't be read or parsed: {(init.parent.resolve() / init.name).as_posix()}"
+    return imports, expected
+
+
+@pytest.mark.parametrize("package", ["acme", "acme.sub"])
+@pytest.mark.parametrize("imports", ["from acme.sub.rows import User", "from acme.sub import rows"])
+def test_a_parent_package_that_does_not_parse_is_reported(tmp_path: Path, package: str, imports: str) -> None:
+    imports, expected = broken_package(tmp_path, package, imports)
+    (tmp_path / "vendor" / package.replace(".", "/") / "__init__.py").write_text("def (:\n", encoding="utf-8")
+    name = "rows.User" if imports.endswith("rows") else "User"
+    assert failure(resolve(tmp_path, imports, name)) == expected
+
+
+@pytest.mark.parametrize("package", ["acme", "acme.sub"])
+def test_a_parent_package_that_is_a_broken_symlink_is_reported(tmp_path: Path, package: str) -> None:
+    imports, expected = broken_package(tmp_path, package)
+    init = tmp_path / "vendor" / package.replace(".", "/") / "__init__.py"
+    init.unlink()
+    symlink(init, init.with_name("gone.py"))
+    assert failure(resolve(tmp_path, imports)) == expected
+
+
+@pytest.mark.parametrize("package", ["acme", "acme.sub"])
+def test_a_parent_package_that_is_unreadable_is_reported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, package: str
+) -> None:
+    imports, expected = broken_package(tmp_path, package)
+    broken = (tmp_path / "vendor" / package.replace(".", "/") / "__init__.py").resolve()
+    original = type(tmp_path).read_bytes
+
+    def read_bytes(path: Path) -> bytes:
+        if path == broken:
+            raise PermissionError(13, "Permission denied")
+        return original(path)
+
+    monkeypatch.setattr(type(tmp_path), "read_bytes", read_bytes)
+    assert failure(resolve(tmp_path, imports)) == expected
+
+
 def test_a_missing_submodule_is_reported(tmp_path: Path) -> None:
     tree(tmp_path / "vendor", {"acme/__init__.py": "from .gone import User\n"})
     resolution = resolve(tmp_path, "from acme import User")

@@ -841,31 +841,32 @@ class ModuleGraph:
     def _find_extra(self, root: Path, parts: tuple[str, ...]) -> _Module | None:
         if (cached := self._extra_modules.get((root, parts))) is not None:
             return cached
+        dotted = ".".join(parts)
         directory = root
-        source = canonical = root
-        for index, part in enumerate(parts):
-            dotted = ".".join(parts[: index + 1])
-            candidates = _sources(directory, part)
-            if len(candidates) > 1:
-                listed = " and ".join(path.as_posix() for path in candidates)
-                msg = f"`{dotted}` is ambiguous: {listed} both exist"
-                raise _RootError(msg)
-            if not candidates:
-                if (unread := _unread(directory, part)) is not None:
-                    raise _unsupported_source(dotted, unread)
-                if index < len(parts) - 1:
-                    raise _missing_source(dotted, root)
-                return None
-            (source,) = candidates
-            canonical = source.resolve()
-            if not canonical.is_relative_to(root):
-                msg = f"`{dotted}` is a symlink that leaves the resolution root: {source.as_posix()}"
-                raise _RootError(msg)
-            if source.name != INIT_FILE and index < len(parts) - 1:
-                raise _missing_source(".".join(parts[: index + 2]), root)
-            directory /= part
-        if (module := _parse(canonical, directory=directory if source.name == INIT_FILE else None)) is None:
-            msg = f"`{'.'.join(parts)}` can't be read or parsed: {source.as_posix()}"
+        if len(parts) > 1:
+            # Python runs every parent package first, so each one must be as usable as the module itself
+            if (package := self._find_extra(root, parts[:-1])) is None:
+                raise _missing_source(".".join(parts[:-1]), root)
+            if package.directory is None:
+                raise _missing_source(dotted, root)
+            directory = package.directory
+        candidates = _sources(directory, parts[-1])
+        if len(candidates) > 1:
+            listed = " and ".join(path.as_posix() for path in candidates)
+            msg = f"`{dotted}` is ambiguous: {listed} both exist"
+            raise _RootError(msg)
+        if not candidates:
+            if (unread := _unread(directory, parts[-1])) is not None:
+                raise _unsupported_source(dotted, unread)
+            return None
+        (source,) = candidates
+        canonical = source.resolve()
+        if not canonical.is_relative_to(root):
+            msg = f"`{dotted}` is a symlink that leaves the resolution root: {source.as_posix()}"
+            raise _RootError(msg)
+        package_directory = directory / parts[-1] if source.name == INIT_FILE else None
+        if (module := _parse(canonical, directory=package_directory)) is None:
+            msg = f"`{dotted}` can't be read or parsed: {source.as_posix()}"
             raise _RootError(msg)
         module.root, module.parts = root, parts
         self._extra_modules[root, parts] = module
