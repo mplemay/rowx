@@ -174,6 +174,9 @@ fn mark_joins(node: &Value, inherited: Option<&NullReason>, marked: &mut Marked)
 // Whether a node computes `expr` itself, from columns and constants alone. EXPLAIN wraps a value that a node below
 // computed in parentheses of its own, `(concat(b.e))`, so parentheses that are not a call's must hold an operation.
 fn is_computed_here(expr: &str) -> bool {
+    if computed::is_constant(expr) {
+        return true;
+    }
     let bytes = expr.as_bytes();
     let mut found = false;
     let mut index = 0;
@@ -601,6 +604,9 @@ mod join {
             "((u.id + 1) * 2)",
             "COALESCE((b.k + 1), 0)",
             "COALESCE(b.e, '(x)'::text)",
+            "42",
+            "'x'::text",
+            "true",
         ] {
             assert!(super::is_computed_here(expr), "{expr}");
         }
@@ -609,6 +615,7 @@ mod join {
             "b.\"a(b\"",
             "(concat(b.e))",
             "((b.k + 1))",
+            "(42)",
             "('x'::text)",
             "(CASE WHEN (b.k > 1) THEN 1 ELSE 2 END)",
             "(count(*) OVER (?))",

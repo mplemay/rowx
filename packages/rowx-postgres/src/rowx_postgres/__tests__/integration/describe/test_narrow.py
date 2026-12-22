@@ -341,6 +341,15 @@ def test_partitioned_table_on_the_nullable_side(schema: str, join: str) -> None:
     [
         ("SELECT COALESCE(b.k, 0) FROM users u LEFT JOIN parted b ON b.k = u.id", [(False, "ComputedExpr")]),
         (
+            "SELECT 42, 'x', count(*) OVER () FROM users u LEFT JOIN parted b ON b.k = u.id",
+            [(False, "ComputedExpr")] * 3,
+        ),
+        (
+            "SELECT x.c, x.d FROM users u LEFT JOIN (SELECT k, 42 AS c, 'x' AS d FROM parted) x ON x.k = u.id",
+            [(True, "OuterJoin")] * 2,
+        ),
+        ("SELECT 42 FROM users u LEFT JOIN parted b ON b.k = u.id", [(False, "ComputedExpr")]),
+        (
             "SELECT a.k, b.k FROM parted a LEFT JOIN parted b ON b.k = a.k",
             [(False, "NotNullColumn"), (True, "OuterJoin")],
         ),

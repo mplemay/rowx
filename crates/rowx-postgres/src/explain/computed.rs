@@ -138,7 +138,7 @@ pub(super) fn is_string_constant(text: &str) -> bool {
         })
 }
 
-fn is_constant(text: &str) -> bool {
+pub(super) fn is_constant(text: &str) -> bool {
     is_number(text) || is_string_constant(text) || matches!(text, "true" | "false")
 }
 
