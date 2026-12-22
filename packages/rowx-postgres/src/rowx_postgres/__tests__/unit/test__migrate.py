@@ -86,7 +86,9 @@ def test_a_zipped_package_reports_the_errors_a_directory_does(
     with pytest.raises(MigrationSourceError) as packaged:
         Migrator(resource)
 
-    assert str(packaged.value) == str(plain.value).replace(str(directory), str(resource).rstrip("/"))
+    # a zip member's path always uses forward slashes, unlike a directory's on Windows
+    expected = str(plain.value).replace(str(directory), str(resource).rstrip("/"))
+    assert str(packaged.value).replace("\\", "/") == expected.replace("\\", "/")
     assert plain.value.path is not None
     assert packaged.value.path == Path(str(resource)) / plain.value.path.name
     assert packaged.value.version == plain.value.version

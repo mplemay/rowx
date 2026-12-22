@@ -39,8 +39,19 @@ def test_a_missing_resource_directory_is_a_source_error(tmp_path: Path, name: st
     with pytest.raises(MigrationSourceError, match="cannot read migration directory") as error:
         read_resources(root / name)
 
-    assert str(error.value.path) == f"{tmp_path / 'app.zip'}/{name}"
+    assert error.value.path == tmp_path / "app.zip" / name
     assert error.value.version is None
+
+
+def test_a_corrupt_resource_is_a_source_error(tmp_path: Path) -> None:
+    root = archive(tmp_path, {"migrations/1_a.sql": b"select 1;"})
+    target = tmp_path / "app.zip"
+    target.write_bytes(target.read_bytes().replace(b"select 1;", b"select 2;"))
+
+    with pytest.raises(MigrationSourceError, match="cannot read migration file") as error:
+        read_resources(root / "migrations")
+
+    assert error.value.path == tmp_path / "app.zip" / "migrations" / "1_a.sql"
 
 
 def test_a_path_is_read_as_a_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

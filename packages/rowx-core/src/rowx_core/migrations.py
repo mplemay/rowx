@@ -7,6 +7,7 @@ from itertools import pairwise
 from pathlib import Path
 from stat import S_ISREG
 from typing import TYPE_CHECKING, Final, Literal
+from zipfile import BadZipFile
 
 from rowx_core.errors import MigrationSourceError
 
@@ -144,7 +145,7 @@ def read_resources(directory: Traversable) -> list[tuple[str, str, bytes]]:
         try:
             if child.is_file():
                 files.append((child.name, str(child), child.read_bytes()))
-        except OSError as error:
+        except (OSError, BadZipFile) as error:
             msg = f"cannot read migration file {child}: {error}"
             raise _error(msg, Path(str(child))) from error
     return files
