@@ -6,6 +6,7 @@ pub mod errors;
 pub mod exec;
 pub mod migrate;
 pub mod named;
+pub mod pipeline;
 pub mod pool;
 pub mod stream;
 pub mod types;
@@ -151,6 +152,7 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<migrate::Migrator>()?;
     module.add_class::<named::RowShape>()?;
     module.add_class::<named::ShapeIssue>()?;
+    module.add_class::<pipeline::Pipeline>()?;
     module.add_class::<pool::Pool>()?;
     module.add_class::<stream::RowStream>()?;
     module.add_class::<types::TypeInfo>()?;

@@ -78,6 +78,26 @@ less precise than the database allows. A `correct` case is a hard-looking shape 
   `cube` is checked when a statement is prepared. `DROP EXTENSION` or `ALTER EXTENSION` while a connection holds a
   cached statement is not noticed until that statement is prepared again.
 
+## Pipeline limits
+
+`async with conn.pipeline() as pipe:` (or `tx.pipeline()`) sends several statements on one PostgreSQL connection
+without waiting for the answers. SQLite has no pipeline.
+
+- **No streaming and no `COPY`.** `fetch` raises inside a pipeline, because an unread stream holds back every response
+  behind it. `COPY` raises because the server would read the statements behind it as its data.
+- **No transaction helper inside.** The connection is busy while the scope is open, so `conn.transaction()`, a
+  savepoint, `commit` and `ping` raise `ConnectionBusyError`. Open the transaction outside and use `tx.pipeline()`.
+- **A cancelled call does not stop its statement.** A PostgreSQL cancel request stops whatever is running, which may be
+  a neighbour. A statement that was sent runs to its end, so it can still write. It is cancelled once the scope is left
+  and no call is waiting, or once the scope itself is cancelled. A statement that was not yet sent never runs.
+- **A retried statement runs late.** A statement that fails on a stale cached plan is run once more, behind the
+  statements already sent.
+- **Session changes wait.** After `SET`, `RESET`, `DISCARD`, `DEALLOCATE` or `set_config` nothing is sent until it is
+  answered. A function that changes `client_encoding` or `standard_conforming_strings` in another way is not noticed
+  until the statements already sent have run.
+- **Preparing is not pipelined.** A statement that is not in the statement cache is prepared before the next one is
+  sent, which costs a round trip.
+
 ## SQLite limits
 
 The v1 SQLite backend leaves these out. Each is a decision, not an oversight.

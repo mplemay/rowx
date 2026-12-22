@@ -69,9 +69,17 @@ impl Taint {
     }
 }
 
+/// What a pipelined statement takes from its connection.
+pub(crate) struct SharedParts<'a> {
+    pub client: Arc<Client>,
+    pub cache: &'a mut StmtCache<Statement>,
+    pub taint: Arc<Taint>,
+}
+
 #[derive(Debug)]
 pub struct Connection {
-    client: Option<Client>,
+    // shared so that a pipelined statement can await its response without holding the connection
+    client: Option<Arc<Client>>,
     task: Option<JoinHandle<()>>,
     broken: Arc<AtomicBool>,
     taint: Arc<Taint>,
@@ -132,7 +140,7 @@ impl Connection {
             }
         });
         Ok(Self {
-            client: Some(client),
+            client: Some(Arc::new(client)),
             task: Some(task),
             broken,
             taint,
@@ -191,6 +199,20 @@ impl Connection {
             return Err(Error::Drift(drift));
         }
         Ok(client)
+    }
+
+    /// `parts` for a pipelined statement: the client is a handle of its own, and the taint can be
+    /// read after the response without the connection.
+    ///
+    /// # Errors
+    /// As `parts`.
+    pub(crate) fn shared_parts(&mut self) -> Result<SharedParts<'_>, Error> {
+        self.client()?;
+        Ok(SharedParts {
+            client: self.client.clone().ok_or(CoreError::Closed)?,
+            cache: &mut self.cache,
+            taint: Arc::clone(&self.taint),
+        })
     }
 
     /// Passes `result` through, unless the session drifted while the operation ran. The rows of the
@@ -278,6 +300,33 @@ pub fn begin_sql(
     Ok(sql)
 }
 
+// the first keyword of `sql`, in upper case
+fn first_keyword(sql: &str) -> String {
+    first_code(sql)
+        .unwrap_or_default()
+        .chars()
+        .take_while(char::is_ascii_alphabetic)
+        .collect::<String>()
+        .to_ascii_uppercase()
+}
+
+/// Whether `sql` is a `COPY`, which only exists as a statement of its own.
+#[must_use]
+pub fn is_copy(sql: &str) -> bool {
+    first_keyword(sql) == "COPY"
+}
+
+/// Whether `sql` may change the session that the statements after it are read and run in.
+///
+/// A `set_config` call anywhere counts, also inside a literal: the cost is only a wait.
+#[must_use]
+pub fn changes_session(sql: &str) -> bool {
+    matches!(
+        first_keyword(sql).as_str(),
+        "SET" | "RESET" | "DISCARD" | "DEALLOCATE"
+    ) || sql.to_ascii_lowercase().contains("set_config")
+}
+
 #[must_use]
 pub fn savepoint_sql(n: u32) -> String {
     format!("SAVEPOINT rowx_sp_{n}")
@@ -293,27 +342,32 @@ pub fn rollback_to_savepoint_sql(n: u32) -> String {
     format!("ROLLBACK TO SAVEPOINT rowx_sp_{n}")
 }
 
+// `sql` from its first token that is not whitespace, a comment or an empty statement (`;`); `None` for an
+// unterminated block comment, which the server rejects
+fn first_code(sql: &str) -> Option<&str> {
+    // Postgres whitespace is ASCII only, and any other character starts a token
+    let space = |c: char| c.is_ascii_whitespace() || c == '\x0b';
+    let mut rest = sql.trim_start_matches(space);
+    loop {
+        if let Some(after) = rest.strip_prefix(';') {
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("--") {
+            // the server ends a line comment at `\r` as well as `\n`
+            rest = after.split_once(['\n', '\r']).map_or("", |(_, tail)| tail);
+        } else if let Some(after) = rest.strip_prefix("/*") {
+            rest = skip_block_comment(after)?;
+        } else {
+            return Some(rest);
+        }
+        rest = rest.trim_start_matches(space);
+    }
+}
+
 /// Whether `sql` opens a transaction or savepoint by hand, judged from its first keyword.
 #[must_use]
 pub fn opens_transaction(sql: &str) -> bool {
-    let mut rest = sql.trim_start();
-    // leading comments and empty statements (`;`) do not change the statement
-    loop {
-        if let Some(after) = rest.strip_prefix(';') {
-            rest = after.trim_start();
-        } else if let Some(after) = rest.strip_prefix("--") {
-            // the server ends a line comment at `\r` as well as `\n`
-            rest = after
-                .split_once(['\n', '\r'])
-                .map_or("", |(_, tail)| tail)
-                .trim_start();
-        } else if let Some(after) = rest.strip_prefix("/*") {
-            rest = skip_block_comment(after).trim_start();
-        } else {
-            break;
-        }
-    }
-    let word: String = rest
+    let word: String = first_code(sql)
+        .unwrap_or_default()
         .chars()
         .take_while(char::is_ascii_alphabetic)
         .collect::<String>()
@@ -322,7 +376,7 @@ pub fn opens_transaction(sql: &str) -> bool {
 }
 
 // block comments nest in Postgres; `after` starts just past the opening `/*`
-fn skip_block_comment(after: &str) -> &str {
+fn skip_block_comment(after: &str) -> Option<&str> {
     let mut depth = 1_usize;
     let mut rest = after;
     while depth > 0 {
@@ -335,10 +389,10 @@ fn skip_block_comment(after: &str) -> &str {
                 depth -= 1;
                 rest = &rest[close + 2..];
             }
-            _ => return "",
+            _ => return None,
         }
     }
-    rest
+    Some(rest)
 }
 
 #[cfg(test)]

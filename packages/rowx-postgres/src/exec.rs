@@ -4,6 +4,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyCFunction, PyList};
 use pyo3_async_runtimes::tokio::future_into_py;
 use rowx_core::error::CoreError;
+use rowx_core::row_shape::Mapping;
 use rowx_core::state::State;
 use rowx_postgres::cancel::{self, Cancel, Hook};
 use rowx_postgres::conn::opens_transaction;
@@ -137,12 +138,26 @@ pub async fn run_fetch(
         .await
         .map_err(|e| PgError(e.into()))?
         .map_err(|e| fail_named(&access, &cancel.state, e, named.as_ref()))?;
+    fetched(&rows, mapping.as_ref(), named.as_ref(), layout)
+}
+
+/// The Python rows of a finished fetch.
+///
+/// # Errors
+/// `DecodeError` for a value that cannot be decoded, `RowConstructError` for a named row whose
+/// constructor raised.
+pub fn fetched(
+    rows: &[Row],
+    mapping: Option<&Mapping>,
+    named: Option<&Py<RowShape>>,
+    layout: Layout,
+) -> PyResult<Py<PyAny>> {
     Python::attach(|py| {
-        let layout = match (&named, rows.first()) {
+        let layout = match (named, rows.first()) {
             (Some(shape), Some(first)) => {
                 // a mapping is always published with a named shape; running on without one would
                 // silently decode tuples
-                let Some(mapping) = &mapping else {
+                let Some(mapping) = mapping else {
                     return Err(interface_error(
                         py,
                         "a named row type was given no column mapping",
@@ -152,7 +167,7 @@ pub async fn run_fetch(
             }
             _ => layout,
         };
-        build(py, &rows, &layout)
+        build(py, rows, &layout)
     })
 }
 

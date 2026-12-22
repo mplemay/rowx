@@ -1,4 +1,7 @@
+use std::future::{Future, poll_fn, ready};
 use std::pin::Pin;
+use std::sync::Arc;
+use std::task::Poll;
 
 use bytes::BytesMut;
 use futures_util::{FutureExt, TryStreamExt, pin_mut};
@@ -199,14 +202,14 @@ fn with_txn_hint(err: Error) -> Error {
 
 // one retry at most: a stale cached plan (0A000) re-prepares, a vanished statement (26000) clears the cache
 #[derive(Default)]
-struct Retrier {
+pub(crate) struct Retrier {
     spent: bool,
     original: Option<Error>,
 }
 
 impl Retrier {
     // Ok means the caller should run the operation again
-    fn on_error(
+    pub(crate) fn on_error(
         &mut self,
         err: Error,
         cache: &mut StmtCache<Statement>,
@@ -264,6 +267,16 @@ async fn fetch_once(
     encode: &impl Encode,
 ) -> Result<Fetched, Error> {
     let (stream, mapping, stmt) = open(client, cache, sql, shape, encode).await?;
+    collect(stream, mapping, &stmt, shape).await
+}
+
+// reads a response to its end, checking the NULLs
+async fn collect(
+    stream: RowStream,
+    mapping: Option<Mapping>,
+    stmt: &Statement,
+    shape: &Shape<'_>,
+) -> Result<Fetched, Error> {
     pin_mut!(stream);
     let owned = mapping
         .as_ref()
@@ -327,6 +340,18 @@ async fn open(
     shape: &Shape<'_>,
     encode: &impl Encode,
 ) -> Result<(RowStream, Option<Mapping>, Statement), Error> {
+    let (stmt, mapping, params) = bind(client, cache, sql, shape, encode).await?;
+    Ok((client.query_raw(&stmt, &params).await?, mapping, stmt))
+}
+
+// everything `open` does before it sends
+async fn bind(
+    client: &Client,
+    cache: &mut StmtCache<Statement>,
+    sql: &str,
+    shape: &Shape<'_>,
+    encode: &impl Encode,
+) -> Result<(Statement, Option<Mapping>, Vec<Param>), Error> {
     let (mut stmt, cached) = prepare(client, cache, sql).await?;
     if cached && check_columns(shape, stmt.columns()).is_err() {
         // a schema change since caching can alter the columns, and the server only reports it on
@@ -337,7 +362,57 @@ async fn open(
     // checked before executing so a statement with no rows still reports a wrong shape
     let mapping = check_columns(shape, stmt.columns())?;
     let params = encode.encode(stmt.params())?;
-    Ok((client.query_raw(&stmt, &params).await?, mapping, stmt))
+    Ok((stmt, mapping, params))
+}
+
+/// The response to a statement that is already on the wire; it borrows neither the client nor the
+/// cache.
+pub(crate) type Response<'a, T> = Pin<Box<dyn Future<Output = Result<T, Error>> + Send + 'a>>;
+
+// tokio-postgres queues a request on the first poll of its future, so polling once here puts the
+// statements on the wire in the order they are sent through this function
+async fn dispatch<'a, T: Send + 'a>(
+    request: impl Future<Output = Result<T, Error>> + Send + 'a,
+) -> Response<'a, T> {
+    let mut response: Response<'a, T> = Box::pin(request);
+    match poll_fn(|cx| Poll::Ready(response.as_mut().poll(cx))).await {
+        Poll::Ready(result) => Box::pin(ready(result)),
+        Poll::Pending => response,
+    }
+}
+
+/// `fetch`, split after the send.
+pub(crate) async fn send_fetch<'a>(
+    client: Arc<Client>,
+    cache: &mut StmtCache<Statement>,
+    sql: &str,
+    shape: &'a Shape<'_>,
+    encode: &impl Encode,
+) -> Result<Response<'a, Fetched>, Error> {
+    let (stmt, mapping, params) = bind(&client, cache, sql, shape, encode).await?;
+    let sent = dispatch(async move {
+        let stream = client.query_raw(&stmt, &params).await?;
+        // the handle is not needed to read, and it would hold up a close
+        drop(client);
+        Ok((stream, stmt))
+    })
+    .await;
+    Ok(Box::pin(async move {
+        let (stream, stmt) = sent.await?;
+        collect(stream, mapping, &stmt, shape).await
+    }))
+}
+
+/// `execute`, split after the send.
+pub(crate) async fn send_execute(
+    client: Arc<Client>,
+    cache: &mut StmtCache<Statement>,
+    sql: &str,
+    encode: &impl Encode,
+) -> Result<Response<'static, u64>, Error> {
+    let (stmt, _) = prepare(&client, cache, sql).await?;
+    let params = encode.encode(stmt.params())?;
+    Ok(dispatch(async move { Ok(client.execute_raw(&stmt, &params).await?) }).await)
 }
 
 /// One trip of a stream.
