@@ -69,6 +69,9 @@ impl TlsSettings {
     /// `Interface` when `sslrootcert` cannot be read or holds no certificates.
     pub fn connector(&self) -> Result<MakeRustlsConnect, Error> {
         // the provider is passed explicitly, so no process-wide default is ever installed
+        // rustls 0.23.48 deprecates the ring provider for lacking post-quantum key exchange; moving off ring is a
+        // separate change because it swaps the crypto backend and its build requirements
+        #[allow(deprecated)]
         let provider = Arc::new(ring::default_provider());
         let verifier = self.verifier(&provider)?;
         let config = ClientConfig::builder_with_provider(provider)
