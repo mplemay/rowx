@@ -782,6 +782,8 @@ struct Slot {
 struct ViewVerdict {
     not_null: bool,
     on_condition: bool,
+    // the column is read from a relation a `DO INSTEAD` rule writes, which a write through the view reaches
+    rule_written: bool,
 }
 
 // a view column is resolved at most 8 views deep
@@ -828,6 +830,7 @@ async fn refine(
                 slot.nullable = false;
                 slot.reason = NullReason::ViewColumn;
                 slot.on_condition = verdict.on_condition;
+                slot.rule_written = verdict.rule_written;
             }
         }
         column_origins.push(found.map(|column| column.origin.clone()));
@@ -1102,6 +1105,7 @@ async fn analyse_definition(
             .map(|s| ViewVerdict {
                 not_null: !s.nullable,
                 on_condition: s.on_condition,
+                rule_written: s.rule_written,
             })
             .collect()
     })
@@ -1412,7 +1416,8 @@ mod tests {
             analyse_definition(&client, definition, &mut ctx).await,
             Some(vec![ViewVerdict {
                 not_null: true,
-                on_condition: false
+                on_condition: false,
+                rule_written: false
             }])
         );
     }

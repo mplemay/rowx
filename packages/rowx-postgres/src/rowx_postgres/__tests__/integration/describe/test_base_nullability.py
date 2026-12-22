@@ -367,6 +367,12 @@ def test_instead_rule_returning_is_nullable(schema: str) -> None:
     assert verdicts(schema, "INSERT INTO ruled VALUES (1) RETURNING id") == [(True, "NullableColumn")]
 
 
+def test_instead_rule_is_followed_through_a_view(schema: str) -> None:
+    execute(schema, *RULED, "CREATE VIEW over_ruled AS SELECT id FROM ruled")
+    assert verdicts(schema, "INSERT INTO over_ruled VALUES (1) RETURNING id") == [(True, "NullableColumn")]
+    assert verdicts(schema, "SELECT id FROM over_ruled") == [(False, "ViewColumn")]
+
+
 def test_instead_rule_leaves_reads_not_null(schema: str) -> None:
     execute(schema, *RULED)
     assert verdicts(schema, "SELECT id FROM ruled") == [(False, "NotNullColumn")]
