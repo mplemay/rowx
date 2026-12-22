@@ -2,7 +2,7 @@
 pub mod common;
 
 use common::TestResult;
-use common::fake_server::{Auth, FakeServer, Reply, Script, Tls};
+use common::fake_server::{Auth, FakeServer, Reply, Script, Seen, Tls};
 use rowx_core::error::CoreError;
 use rowx_postgres::conn::Connection;
 use rowx_postgres::dsn::ConnectOptions;
@@ -84,8 +84,8 @@ async fn refused_port_is_interface_error() -> TestResult {
 
 #[tokio::test]
 async fn client_certificate_settings_are_interface_errors() -> TestResult {
-    let Err(err) = ConnectOptions::from_dsn("postgres://u@h/db?sslcert=/x") else {
-        return Err("parse unexpectedly succeeded".into());
+    let Err(err) = ConnectOptions::from_dsn("postgres://u@h/db?sslcert=/x")?.build() else {
+        return Err("build unexpectedly succeeded".into());
     };
     assert!(matches!(err, Error::Interface(_)));
     Ok(())
@@ -439,7 +439,7 @@ async fn refused(
     auth: Auth,
     certs: Option<&std::path::Path>,
     extra: &str,
-) -> TestResult<(Error, common::fake_server::Seen)> {
+) -> TestResult<(Error, Seen)> {
     let server = FakeServer::start(vec![script(tls, auth)], certs)?;
     let result = connect_fake(server.port(), extra).await;
     let Err(err) = result else {
@@ -569,5 +569,75 @@ async fn s_followed_by_plaintext_never_falls_back_to_plaintext() -> TestResult {
             "{mode}: {seen:?}"
         );
     }
+    Ok(())
+}
+
+// `None` when TLS tests skip; certificates made before client ones existed must be regenerated
+fn client_certs() -> TestResult<Option<std::path::PathBuf>> {
+    let Some(certs) = common::test_certs()? else {
+        return Ok(None);
+    };
+    if !certs.join("client.crt").exists() {
+        return Err("scripts/gen-certs.sh did not generate client.crt".into());
+    }
+    Ok(Some(certs))
+}
+
+fn client_options(certs: &std::path::Path, cert: &str, key: &str) -> String {
+    format!(
+        "sslmode=verify-full {} sslcert={} sslkey={}",
+        root_option(certs),
+        certs.join(cert).display(),
+        certs.join(key).display()
+    )
+}
+
+#[tokio::test]
+async fn a_client_certificate_is_presented_by_the_connection_and_its_cancel() -> TestResult {
+    let Some(certs) = client_certs()? else {
+        return Ok(());
+    };
+    let server =
+        FakeServer::start_requiring_client_cert(vec![script(Tls::Accept, Auth::Ok)], &certs)?;
+    let options = client_options(&certs, "client.crt", "client.key");
+    connect_and_cancel(&server, &options).await??;
+    let seen = server.finished(2)?;
+    assert!(seen.iter().any(Seen::startup_in_tls), "{seen:?}");
+    assert!(seen.iter().any(Seen::cancel_in_tls), "{seen:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_server_that_requires_a_client_certificate_refuses_without_a_trusted_one() -> TestResult {
+    let Some(certs) = client_certs()? else {
+        return Ok(());
+    };
+    let none = format!("sslmode=verify-full {}", root_option(&certs));
+    let untrusted = client_options(&certs, "other-client.crt", "other-client.key");
+    for options in [none, untrusted] {
+        let server =
+            FakeServer::start_requiring_client_cert(vec![script(Tls::Accept, Auth::Ok)], &certs)?;
+        assert!(
+            connect_fake(server.port(), &options).await.is_err(),
+            "{options}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_key_for_another_certificate_fails_before_the_socket_opens() -> TestResult {
+    let Some(certs) = client_certs()? else {
+        return Ok(());
+    };
+    let options = client_options(&certs, "client.crt", "other-client.key");
+    // nothing listens on port 1, so any other error would mean a socket was tried first
+    let Err(err) = connect_fake(1, &options).await else {
+        return Err("connect unexpectedly succeeded".into());
+    };
+    assert_eq!(
+        err,
+        Error::Interface("sslkey does not match sslcert".to_owned())
+    );
     Ok(())
 }

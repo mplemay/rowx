@@ -14,6 +14,7 @@ use rustls::{
 use tokio_postgres::config::SslMode;
 use tokio_postgres_rustls::MakeRustlsConnect;
 
+use crate::client_cert::{self, ClientAuth};
 use crate::error::Error;
 
 /// libpq's `sslmode`, including the modes tokio-postgres cannot express.
@@ -60,13 +61,16 @@ impl Mode {
 pub struct TlsSettings {
     pub mode: Mode,
     pub root_cert: Option<PathBuf>,
+    pub client_auth: Option<ClientAuth>,
 }
 
 impl TlsSettings {
     /// One connector serves both the connection and its cancel requests.
     ///
     /// # Errors
-    /// `Interface` when `sslrootcert` cannot be read or holds no certificates.
+    /// `Interface` when `sslrootcert` cannot be read or holds no certificates, and as
+    /// `ClientAuth::load` or for a key that does not match its certificate. `sslmode=disable` reads no
+    /// client certificate, as in libpq.
     pub fn connector(&self) -> Result<MakeRustlsConnect, Error> {
         // the provider is passed explicitly, so no process-wide default is ever installed
         // rustls 0.23.48 deprecates the ring provider for lacking post-quantum key exchange; moving off ring is a
@@ -80,8 +84,16 @@ impl TlsSettings {
                 Error::Interface("TLS setup failed: unsupported protocol versions".to_owned())
             })?
             .dangerous()
-            .with_custom_certificate_verifier(verifier)
-            .with_no_client_auth();
+            .with_custom_certificate_verifier(verifier);
+        let config = match &self.client_auth {
+            Some(auth) if self.mode != Mode::Disable => {
+                let (chain, key) = auth.load()?;
+                config
+                    .with_client_auth_cert(chain, key)
+                    .map_err(|e| client_cert::rejected(&e))?
+            }
+            _ => config.with_no_client_auth(),
+        };
         Ok(MakeRustlsConnect::new(config))
     }
 
@@ -276,9 +288,25 @@ mod tests {
             let settings = TlsSettings {
                 mode,
                 root_cert: None,
+                client_auth: None,
             };
             assert!(settings.connector().is_ok(), "{mode:?}");
         }
+    }
+
+    #[test]
+    fn disable_reads_no_client_certificate() {
+        let mut settings = TlsSettings {
+            mode: Mode::Disable,
+            root_cert: None,
+            client_auth: Some(ClientAuth {
+                cert: PathBuf::from("/nonexistent/c.crt"),
+                key: PathBuf::from("/nonexistent/c.key"),
+            }),
+        };
+        assert!(settings.connector().is_ok());
+        settings.mode = Mode::Prefer;
+        assert!(settings.connector().is_err());
     }
 
     #[test]
@@ -286,6 +314,7 @@ mod tests {
         let settings = TlsSettings {
             mode: Mode::VerifyFull,
             root_cert: Some(PathBuf::from("/nonexistent/zq9-ca.pem")),
+            client_auth: None,
         };
         let message = match settings.connector() {
             Err(Error::Interface(message)) => message,
@@ -303,6 +332,7 @@ mod tests {
         let settings = TlsSettings {
             mode: Mode::Require,
             root_cert: Some(path.clone()),
+            client_auth: None,
         };
         let result = settings.connector();
         std::fs::remove_file(&path)?;
