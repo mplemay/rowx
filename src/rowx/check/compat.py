@@ -3,7 +3,7 @@ import os
 import subprocess  # ruff: ignore[suspicious-subprocess-import]
 import sys
 from contextlib import AsyncExitStack, ExitStack, asynccontextmanager
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from pathlib import Path
 from tempfile import TemporaryDirectory, TemporaryFile
 from typing import TYPE_CHECKING, Final, Protocol, runtime_checkable
@@ -175,13 +175,7 @@ def _site_complete(site: SiteCoverage, *, own: bool) -> bool:
 def _show(result: RunResult, snapshot: Snapshot) -> None:
     from rowx.check.cli import _coverage  # ruff: ignore[import-outside-top-level]
 
-    reports = []
-    for report in result.reports:
-        if report.wider_nullability:
-            continue
-        diagnostic = report.diagnostic
-        notes = tuple(note.replace(str(snapshot.root) + "/", "") for note in diagnostic.notes)
-        reports.append(replace(report, diagnostic=replace(diagnostic, notes=notes)))
+    reports = [report for report in result.reports if not report.wider_nullability]
     sys.stdout.write(render_text(reports, result.sources, snapshot.root))
     sys.stdout.write(_coverage(result, snapshot.root))
 

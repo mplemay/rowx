@@ -153,7 +153,7 @@ class AliasSite:
     generic: str | None = None
 
     def notes(self) -> tuple[str, ...]:
-        where = f"alias defined at {self.path}:{self.span.line}:{self.span.col}"
+        where = f"alias defined at {self.path.as_posix()}:{self.span.line}:{self.span.col}"
         return (where,) if self.generic is None else (where, self.generic)
 
 
@@ -1146,7 +1146,7 @@ class _Resolver:
             self.alias = AliasSite(path=alias.module.path, span=alias.site)
         if alias.params and self.alias.generic is None:
             arguments = ", ".join(f"{p.name} = {self._text(env[p.key])}" for p in alias.params)
-            where = f"{alias.module.path}:{alias.site.line}:{alias.site.col}"
+            where = f"{alias.module.path.as_posix()}:{alias.site.line}:{alias.site.col}"
             generic = f"generic alias `{alias.name}` defined at {where}, with {arguments}"
             self.alias = replace(self.alias, generic=generic)
         in_alias, self._in_alias = self._in_alias, True
@@ -2371,7 +2371,9 @@ class _Resolver:
         shown = ", ".join(self._text(env[p.key]) for p in params)
         with_ = ", ".join(f"{p.name} = {self._text(env[p.key])}" for p in params)
         span = klass.module.span(klass.node)
-        generic = f"`{klass.name}` is generic, defined at {klass.module.path}:{span.line}:{span.col}, with {with_}"
+        generic = (
+            f"`{klass.name}` is generic, defined at {klass.module.path.as_posix()}:{span.line}:{span.col}, with {with_}"
+        )
         return _Owner(klass, f"{klass.name}[{shown}]", typeddict, env, generic)
 
     # the type parameters in scope for a field: the root class's, bound through each base on the way to the class that
@@ -2394,7 +2396,7 @@ class _Resolver:
             expr, override = self._strip_field(source.annotation, source.module)
             elem = _to_elem(self._scoped(expr, source.module, (), self._field_env(owner, source)), allow_none=True)
         except RejectError as reject:
-            notes = [f"field defined at {source.module.path}:{span.line}:{span.col}"]
+            notes = [f"field defined at {source.module.path.as_posix()}:{span.line}:{span.col}"]
             if owner.generic is not None:
                 notes.append(owner.generic)
             message = f'{reject.message} (field "{source.key}" of `{owner.type_name}`)'
