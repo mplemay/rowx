@@ -12,6 +12,8 @@ permissions:
 # `uv run` must not sync, which would rebuild the extension; each job builds it once with `maturin develop`.
 env:
   UV_NO_SYNC: "1"
+  # kache cannot cache incremental compiles
+  CARGO_INCREMENTAL: "0"
 
 concurrency:
   group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
@@ -39,21 +41,19 @@ jobs:
           persist-credentials: false
 
       - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: ${{ matrix.python-version }}
           enable-cache: true
           cache-dependency-glob: uv.lock
           save-cache: ${{ github.ref == 'refs/heads/main' }}
 
-      - name: Install the pinned Rust toolchain
-        run: bash scripts/ci-rust-toolchain.sh
-
-      - name: Cache Rust build artifacts
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Set up Rust
+        uses: $/.github/actions/rust
         with:
-          key: ci-python-${{ matrix.package }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-key: test-${{ matrix.package }}
+          # both Python versions restore the same cache, and only one of them can write it
+          save-cache: ${{ matrix.python-version == '3.14' }}
 
       - name: Start PostgreSQL
         if: runner.os == 'Linux' && matrix.package == 'postgres'
@@ -87,7 +87,7 @@ jobs:
           persist-credentials: false
 
       - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: "3.14"
           enable-cache: false
@@ -142,14 +142,10 @@ jobs:
         with:
           python-version: "3.14"
 
-      - name: Install the pinned Rust toolchain
-        run: bash scripts/ci-rust-toolchain.sh
-
-      - name: Cache Rust build artifacts
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Set up Rust
+        uses: $/.github/actions/rust
         with:
-          workspaces: . -> target
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-key: wheel-embedded
 
       - name: Build the wheel
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
@@ -186,21 +182,18 @@ jobs:
           persist-credentials: false
 
       - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: ${{ matrix.python-version }}
           enable-cache: true
           cache-dependency-glob: uv.lock
           save-cache: ${{ github.ref == 'refs/heads/main' }}
 
-      - name: Install the pinned Rust toolchain
-        run: bash scripts/ci-rust-toolchain.sh
-
-      - name: Cache Rust build artifacts
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Set up Rust
+        uses: $/.github/actions/rust
         with:
-          workspaces: . -> target
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-key: test-embedded
+          save-cache: ${{ matrix.python-version == '3.14' }}
 
       - name: Download the embedded wheel
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -244,21 +237,17 @@ jobs:
           persist-credentials: false
 
       - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: "3.14"
           enable-cache: true
           cache-dependency-glob: uv.lock
           save-cache: ${{ github.ref == 'refs/heads/main' }}
 
-      - name: Install the pinned Rust toolchain
-        run: bash scripts/ci-rust-toolchain.sh
-
-      - name: Cache Rust build artifacts
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Set up Rust
+        uses: $/.github/actions/rust
         with:
-          workspaces: . -> target
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-key: lint
 
       - name: Download the embedded wheel
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -281,21 +270,17 @@ jobs:
           persist-credentials: false
 
       - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: "3.14"
           enable-cache: true
           cache-dependency-glob: uv.lock
           save-cache: ${{ github.ref == 'refs/heads/main' }}
 
-      - name: Install the pinned Rust toolchain
-        run: bash scripts/ci-rust-toolchain.sh
-
-      - name: Cache Rust build artifacts
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Set up Rust
+        uses: $/.github/actions/rust
         with:
-          workspaces: . -> target
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-key: distributions
 
       - name: Validate workspace versions and wheel interfaces
         run: bash scripts/ci-distributions.sh
@@ -319,19 +304,15 @@ jobs:
           persist-credentials: false
 
       - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: "3.14"
           enable-cache: false
 
-      - name: Install the pinned Rust toolchain
-        run: bash scripts/ci-rust-toolchain.sh
-
-      - name: Cache Rust build artifacts
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Set up Rust
+        uses: $/.github/actions/rust
         with:
-          key: ci-sqlite-wheel
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-key: wheel-sqlite
 
       # builds the wheel, installs `rowx[sqlite]` in a clean environment, and runs a file-database query
       - name: Build, install and smoke test the wheel
@@ -366,22 +347,17 @@ jobs:
           persist-credentials: false
 
       - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: "3.14"
           enable-cache: true
           cache-dependency-glob: uv.lock
           save-cache: ${{ github.ref == 'refs/heads/main' }}
 
-      - name: Install the pinned Rust toolchain
-        run: bash scripts/ci-rust-toolchain.sh
-
-      - name: Cache Rust build artifacts
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Set up Rust
+        uses: $/.github/actions/rust
         with:
-          # one workspace: `uv sync` builds the engine (and Wasmer) into the same target directory
-          workspaces: . -> target
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-key: examples
 
       - name: Install the dependencies
         run: uv sync --frozen --no-install-package rowx-postgres --no-install-package rowx-sqlite --no-install-package rowx-embedded
@@ -435,7 +411,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: "3.14"
           enable-cache: false
@@ -457,11 +433,23 @@ jobs:
       - examples
       - changelog
     if: always()
+    permissions:
+      actions: read # list the jobs of this run
+      contents: read
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
       - name: Require all CI jobs to succeed
         env:
           ALL_SUCCEEDED: ${{ !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') && !contains(needs.*.result, 'skipped') }}
         run: test "$ALL_SUCCEEDED" = true
+
+      - name: Require every job to have run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/ci-required.sh
 
   tag-release:
     name: Tag release
@@ -478,7 +466,7 @@ jobs:
           persist-credentials: false
 
       - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: "3.14"
           enable-cache: false

@@ -1186,8 +1186,7 @@ def test_rendered_reports_match_the_docker_goldens_at_any_job_count(
     )
     assert (code, err) == (1, "")
     expected = EXPECTED_DIR / (f"{name}.json.txt" if fmt == "json" else f"{name}.txt")
-    shown = out.replace(str(root.resolve()), "<root>").replace(str(root), "<root>")
-    assert shown == expected.read_text(encoding="utf-8")
+    assert out == expected.read_text(encoding="utf-8")
 
 
 @pytest.fixture

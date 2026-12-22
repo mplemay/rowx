@@ -116,6 +116,8 @@ class _Scope:
     aliases: dict[str, ast.expr] = field(default_factory=dict)
     # the names whose declaration is evidently a `Template`, resolved in the scope that evaluates the annotation
     templates: set[str] = field(default_factory=set)
+    # the names that a `global` or `nonlocal` statement in another scope can rebind
+    rebound: set[str] = field(default_factory=set)
 
     def bind(self, name: str, tag: Tag = "other") -> None:
         self.bindings.setdefault(name, []).append(tag)
@@ -156,6 +158,42 @@ def _bind_arguments(scope: _Scope, arguments: ast.arguments) -> None:
     for arg in (arguments.vararg, arguments.kwarg):
         if arg is not None:
             scope.bind(arg.arg)
+
+
+# fill `rebound` with the names of each function that a nested `nonlocal` rebinds, and return the `nonlocal` names in
+# `node` that refer to a scope around it
+def _nonlocal_targets(node: ast.AST, rebound: dict[ast.AST, set[str]]) -> set[str]:
+    own: set[str] = set()
+    global_names: set[str] = set()
+    nested: set[str] = set()
+    pending = list(ast.iter_child_nodes(node))
+    while pending:
+        match child := pending.pop():
+            case ast.FunctionDef() | ast.AsyncFunctionDef() | ast.ClassDef():
+                nested |= _nonlocal_targets(child, rebound)
+            case ast.Nonlocal():
+                own.update(child.names)
+            case ast.Global():
+                global_names.update(child.names)
+            # an expression holds no statements
+            case ast.expr():
+                pass
+            case _:
+                pending.extend(ast.iter_child_nodes(child))
+    # a class body binds nothing a `nonlocal` can refer to
+    if nested and isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+        local = _Scope.build(node).bindings.keys() - own - global_names
+        rebound[node] = nested & local
+        nested -= local
+    return own | nested
+
+
+# the names of each scope that can be rebound from another scope
+def _rebound_names(tree: ast.Module) -> dict[ast.AST, set[str]]:
+    declared_global = {name for node in ast.walk(tree) if isinstance(node, ast.Global) for name in node.names}
+    rebound: dict[ast.AST, set[str]] = {tree: declared_global}
+    _nonlocal_targets(tree, rebound)
+    return rebound
 
 
 def _as_query_kind(name: str) -> QueryKind | None:
@@ -349,11 +387,8 @@ class _Finder(ast.NodeVisitor):
     def __init__(self, path: Path, tree: ast.Module, lines: _Lines) -> None:
         self._path = path
         self._lines = lines
-        # a name declared `global` or `nonlocal` anywhere can be rebound from another scope
-        self._declared = {
-            name for node in ast.walk(tree) if isinstance(node, (ast.Global, ast.Nonlocal)) for name in node.names
-        }
-        self._scopes = [_Scope.build(tree)]
+        self._rebound = _rebound_names(tree)
+        self._scopes = [self._build_scope(tree)]
         self._resolve_hints(self._scopes[0], [])
         self._annotating = 0
         self.result = FileResult(path=path, tree=tree)
@@ -380,6 +415,11 @@ class _Finder(ast.NodeVisitor):
             concats=tuple(self._concats),
             dynamic_specs=tuple(self._dynamic_specs),
         )
+
+    def _build_scope(self, node: Scoped | Comprehension) -> _Scope:
+        scope = _Scope.build(node)
+        scope.rebound = self._rebound.get(node, set())
+        return scope
 
     def _report(self, rule: Rule, message: str, node: ast.expr | ast.stmt | ast.alias) -> None:
         self.result.diagnostics.append(
@@ -529,7 +569,7 @@ class _Finder(ast.NodeVisitor):
             case ast.Call(func=func):
                 return (ref := self._templatelib_ref(func)) is not None and ref.name == "Template" and not ref.ambiguous
             case ast.Name(id=name) if (scope := self._lookup_scope(name)) is not None:
-                return name not in self._declared and len(scope.bindings[name]) == 1 and name in scope.templates
+                return name not in scope.rebound and len(scope.bindings[name]) == 1 and name in scope.templates
         return False
 
     def _is_template_annotation(self, annotation: ast.expr) -> bool:
@@ -608,6 +648,10 @@ class _Finder(ast.NodeVisitor):
         if isinstance(node, ast.Tuple):
             for item in node.elts:
                 self._type_level_visit(item)
+        # each member of a union is judged alone, so a call member doesn't make the others runtime values
+        elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+            self._type_level_visit(node.left)
+            self._type_level_visit(node.right)
         elif self._is_type_expr(node):
             self._type_level += 1
             self.visit(node)
@@ -659,7 +703,7 @@ class _Finder(ast.NodeVisitor):
         return 1
 
     def _scoped(self, node: Scoped | Comprehension, body: Iterable[ast.AST | None]) -> None:
-        scope = _Scope.build(node)
+        scope = self._build_scope(node)
         self._resolve_hints(scope, self._scopes)
         self._scopes.append(scope)
         self._visit_all(body)
@@ -868,9 +912,14 @@ class _Finder(ast.NodeVisitor):
         self._type_level = type_level
 
     def _class_operands(self, node: ast.expr) -> list[ast.expr]:
-        if isinstance(node, ast.Tuple):
-            return [operand for elt in node.elts for operand in self._class_operands(elt)]
-        return [node]
+        match node:
+            case ast.Tuple(elts=parts):
+                pass
+            case ast.BinOp(left=left, op=ast.BitOr(), right=right):
+                parts = [left, right]
+            case _:
+                return [node]
+        return [operand for part in parts for operand in self._class_operands(part)]
 
     def _visit_type_check(self, node: ast.Call) -> None:
         self.visit(node.func)

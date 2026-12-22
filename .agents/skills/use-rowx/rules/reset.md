@@ -11,10 +11,11 @@ See [Security](../references/security.md).
 
 ## `reset_query=None` is unsafe for a shared pool
 
-When a connection returns to the pool, the next checkout inherits session state. The default `RESET_QUERY` clears
-the session user and the role (cleared by `RESET SESSION AUTHORIZATION`, not by `RESET ALL`), settings, advisory
-locks, cursors, `LISTEN`s, and temporary tables. `reset_query=None` is unsafe for a pool that serves more than one
-tenant or role: nothing then clears `SET ROLE`, `search_path`, temporary tables, advisory locks, or custom settings.
+When a connection returns to the pool, the next checkout inherits session state. The default `RESET_QUERY` clears the
+session user and the role (cleared by `RESET SESSION AUTHORIZATION`, not by `RESET ALL`), settings, advisory locks,
+cursors, `LISTEN`s, temporary tables, and sequence state (`currval()` and `lastval()`). `reset_query=None` is unsafe for
+a pool that serves more than one tenant or role: nothing then clears `SET ROLE`, `search_path`, temporary tables,
+advisory locks, or custom settings.
 
 Incorrect:
 
@@ -42,11 +43,11 @@ Any string passed as `reset_query` replaces `RESET_QUERY` entirely.
 
 `RESET ALL` resets neither the role nor session authorization.
 
-It still does not discard temporary tables, advisory locks, cursors, or `LISTEN`s. Keep every part you rely on. The
-default is `RESET_QUERY`:
+It still does not discard temporary tables, advisory locks, cursors, `LISTEN`s, or sequence state. Keep every part you
+rely on. The default is `RESET_QUERY`:
 
 ```text
-RESET SESSION AUTHORIZATION; RESET ALL; SELECT pg_catalog.pg_advisory_unlock_all(); CLOSE ALL; UNLISTEN *; DISCARD TEMP;
+RESET SESSION AUTHORIZATION; RESET ALL; SELECT pg_catalog.pg_advisory_unlock_all(); CLOSE ALL; UNLISTEN *; DISCARD TEMP; DISCARD SEQUENCES;
 ```
 
 A custom `reset_query` replaces that list.

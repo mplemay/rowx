@@ -110,14 +110,16 @@ The trust model of an embedded database (a private socket directory, trust authe
 ## Pool reset
 
 - The default `RESET_QUERY` leaves a pooled connection with none of the previous checkout's session state: advisory
-  locks, cursors, `LISTEN`, every `SET`, the role and session authorization, and temp tables
-  ([Release](driver.md#release)).
+  locks, cursors, `LISTEN`, every `SET`, the role and session authorization, temp tables, and
+  sequence state ([Release](driver.md#release)).
   - The batch starts with `RESET SESSION AUTHORIZATION` (which `RESET ALL` does not cover) and then `RESET ALL`, and
     its function is `pg_catalog`-qualified.
   - When rowx believes no transaction is open, an idle guard runs with the reset. A custom reset query is a separate
     round trip after the guard or `ROLLBACK`. `reset_query=None` with no transaction flag sends no guard. A reset
     inside an open transaction fails and the connection is discarded.
   - A temp table matters because `pg_temp` is searched first for relations.
+  - `DISCARD SEQUENCES` clears `currval()` and `lastval()`. It also drops values preallocated from a sequence with
+    `CACHE` above 1, which can leave gaps.
   - `DEALLOCATE ALL` is not part of the reset, because rowx's protocol-level statements are cached per connection.
     SQL-level `PREPARE` is unsupported across checkouts.
 - `reset_query=None` turns the reset off, and is **unsafe for multi-tenant pools**.

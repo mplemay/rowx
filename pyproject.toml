@@ -81,9 +81,9 @@ dev = [
     "ruff>=0.17.3",
     "rumdl>=0.3.2",
     "shellcheck-py==0.11.0.1",
-    "shfmt-py==4.2.0",
+    "shfmt-py==4.3.0",
     "ty>=0.0.95",
-    "zizmor==1.32.0",
+    "zizmor==1.33.1",
 ]
 bench = [
     "asyncpg>=0.31.0",
@@ -94,7 +94,7 @@ bench-drivers = [
     "sqlalchemy[asyncio]>=2.0.41",
 ]
 docs = [
-    "zensical==0.1.2",
+    "zensical==0.1.6",
 ]
 changelog = [
     "git-cliff==2.14.2",
