@@ -1,0 +1,32 @@
+name: Rust
+description: Install the pinned Rust toolchain and cache compiles with kache
+
+inputs:
+  cache-key:
+    description: Name of the build this job does; jobs that compile different things need different names
+    required: true
+  save-cache:
+    description: Set to false in a job that shares another job's cache-key and should only restore it
+    default: "true"
+
+runs:
+  using: composite
+  steps:
+    - name: Install the pinned Rust toolchain
+      shell: bash
+      run: bash scripts/ci-rust-toolchain.sh
+
+    - name: Cache compiles with kache
+      uses: kunobi-ninja/kache-action@66f8e9fa2c4dc1d4e3e1b2018a2cd8161ae41288 # v1
+      # a broken cache must not fail the build, which then compiles without it
+      continue-on-error: true
+      with:
+        version: v2.5.1
+        cache-key-prefix: kache-${{ inputs.cache-key }}
+        save-cache: ${{ inputs.save-cache == 'true' && github.ref == 'refs/heads/main' }}
+        cache-dir: ${{ runner.temp }}/kache
+        # proc macros, build scripts and test binaries
+        cache-executables: "true"
+        # not on Windows, where this would swap MSVC for clang-cl, and release builds use MSVC
+        cache-c-cpp: ${{ runner.os != 'Windows' }}
+        pr-comment: "false"
