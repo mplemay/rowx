@@ -1,7 +1,15 @@
+import os
+import warnings
 from dataclasses import dataclass, field, fields, replace
 from typing import TYPE_CHECKING, Final, Literal, Self, override
 
-from rowx_postgres._core import parse_dsn as parse_dsn_impl
+from rowx_core.errors import InterfaceError
+
+from rowx_postgres._core import (
+    apply_libpq_env as apply_libpq_env_impl,
+    parse_dsn as parse_dsn_impl,
+    parse_dsn_as_written as parse_dsn_as_written_impl,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -30,6 +38,23 @@ class ConnectOptions:
     @classmethod
     def from_dsn(cls, dsn: str, /, **overrides: object) -> Self:
         return replace(cls(**parse_dsn_impl(dsn)), **overrides)
+
+    # opt-in: `from_dsn` never reads the environment. The overrides are applied first, so the password file is
+    # matched against the server that is connected to
+    @classmethod
+    def from_libpq_env(cls, dsn: str = "", /, *, environ: Mapping[str, str] | None = None, **overrides: object) -> Self:
+        options = replace(cls(**parse_dsn_as_written_impl(dsn)), **overrides)
+        source = os.environ if environ is None else environ
+        wanted = {name: value for name, value in source.items() if name.startswith("PG") or name in {"HOME", "APPDATA"}}
+        for name, value in wanted.items():
+            # checked here, because the conversion to Rust would raise an error that carries the whole value
+            if any("\ud800" <= char <= "\udfff" for char in value):
+                msg = f"environment variable {name} is not valid UTF-8"
+                raise InterfaceError(msg)
+        found, warning = apply_libpq_env_impl(options, wanted)
+        if warning is not None:
+            warnings.warn(warning, UserWarning, stacklevel=2)
+        return replace(options, **found)
 
     def with_connect_timeout(self, seconds: float) -> Self:
         return replace(self, connect_timeout=seconds)

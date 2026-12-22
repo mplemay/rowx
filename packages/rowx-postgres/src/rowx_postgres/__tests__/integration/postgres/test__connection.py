@@ -623,6 +623,30 @@ def test_half_a_client_certificate_and_crls_raise_interface_error(ssl_dsn: str, 
     _connect_error(_kv(ssl_dsn, **{key: "/nonexistent"}))
 
 
+@pytest.mark.parametrize("source", ["PGPASSWORD", "PGPASSFILE"])
+@pytest.mark.server(needs="auth")
+@pytest.mark.db
+def test_the_environment_supplies_the_password(tmp_path: Path, source: str) -> None:
+    parts = urlparse(_require_env("ROWX_TEST_DSN"))
+    password = parts.password or ""
+    passfile = tmp_path / "pgpass"
+    passfile.write_text("*:*:*:*:" + password.replace("\\", "\\\\").replace(":", "\\:") + "\n")
+    passfile.chmod(0o600)
+    environ = {
+        "PGHOST": parts.hostname or "127.0.0.1",
+        "PGPORT": str(parts.port or 5432),
+        "PGUSER": parts.username or "",
+        "PGDATABASE": parts.path.lstrip("/"),
+        source: password if source == "PGPASSWORD" else str(passfile),
+    }
+
+    async def run() -> object:
+        async with await connect(ConnectOptions.from_libpq_env(environ=environ)) as conn:
+            return await _scalar(conn, "SELECT current_user::text")
+
+    assert asyncio.run(run()) == parts.username
+
+
 CLIENT_DN: Final[str] = "SELECT client_dn FROM pg_stat_ssl WHERE pid = pg_backend_pid()"
 
 

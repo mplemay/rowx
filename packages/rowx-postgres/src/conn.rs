@@ -363,6 +363,38 @@ pub(crate) fn options_from_py(py: Python<'_>, opts: &Bound<'_, PyAny>) -> PyResu
 #[pyfunction]
 pub fn parse_dsn<'py>(py: Python<'py>, dsn: &str) -> PyResult<Bound<'py, PyDict>> {
     let opts = ConnectOptions::from_dsn(dsn).map_err(|e| to_py_err(py, &e))?;
+    options_to_dict(py, opts)
+}
+
+/// `ConnectOptions.from_libpq_env`: the DSN and overrides first, then the variables of `environ` and
+/// the password file for what they left unset. Returns the fields and a warning to raise.
+///
+/// # Errors
+/// `InterfaceError` for bad options, and for a variable rowx cannot honour.
+#[pyfunction]
+pub fn apply_libpq_env<'py>(
+    py: Python<'py>,
+    options: &Bound<'py, PyAny>,
+    environ: &Bound<'py, PyDict>,
+) -> PyResult<(Bound<'py, PyDict>, Option<&'static str>)> {
+    let options = options_from_py(py, options)?;
+    let environ: HashMap<String, String> = environ.extract()?;
+    // the password file is read without the GIL
+    let resolved = py
+        .detach(|| options.with_libpq_env(&|name| environ.get(name).cloned()))
+        .map_err(|e| to_py_err(py, &e))?;
+    Ok((options_to_dict(py, resolved.options)?, resolved.warning))
+}
+
+/// # Errors
+/// `InterfaceError` for a DSN that cannot be parsed or uses an unsupported setting.
+#[pyfunction]
+pub fn parse_dsn_as_written<'py>(py: Python<'py>, dsn: &str) -> PyResult<Bound<'py, PyDict>> {
+    let opts = ConnectOptions::from_dsn_as_written(dsn).map_err(|e| to_py_err(py, &e))?;
+    options_to_dict(py, opts)
+}
+
+fn options_to_dict(py: Python<'_>, opts: ConnectOptions) -> PyResult<Bound<'_, PyDict>> {
     let out = PyDict::new(py);
     out.set_item("host", opts.host)?;
     out.set_item("port", opts.port)?;
