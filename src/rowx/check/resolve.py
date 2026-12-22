@@ -216,6 +216,8 @@ class _Module:
     bindings: dict[str, list[_Binding]] = field(default_factory=dict)
     stars: list[tuple[int, str | None]] = field(default_factory=list)
     all_names: frozenset[str] | None = None
+    # `from __future__ import annotations`, which keeps every annotation as its source text
+    postponed: bool = False
 
     def span(self, node: ast.stmt | ast.expr) -> Span:
         end_line = node.end_lineno or node.lineno
@@ -372,6 +374,8 @@ class _Source:
     default: bool = False
     total: bool = True
     pydantic: _PydField | None = None
+    # a pydantic field only: a `default` keyword, in the value or in `Annotated`
+    keyword_default: bool = False
     # the class that declares the field, whose type parameters its annotation names
     owner: _Class | None = None
 
@@ -415,6 +419,8 @@ class _Info:
     init: bool = True
     decorated: bool = False
     attrs: dict[str, _Attr] = field(default_factory=dict)
+    # a pydantic dataclass only: the fields whose class attribute pydantic replaces with the merged `default`
+    plain_defaults: set[str] = field(default_factory=set)
     # a pydantic form only: the merged config, and why a before or wrap validator makes every name unknown
     config: _Config = field(default_factory=_Config)
     rewrites: str | None = None
@@ -624,6 +630,12 @@ def _parse(path: Path, *, directory: Path | None) -> _Module | None:
     except OSError, SyntaxError, UnicodeDecodeError, LookupError, ValueError:
         return None
     module = _Module(path=path, tree=tree, directory=directory, lines=text.encode().splitlines(keepends=True))
+    module.postponed = any(
+        isinstance(stmt, ast.ImportFrom)
+        and stmt.module == "__future__"
+        and any(alias.name == "annotations" for alias in stmt.names)
+        for stmt in tree.body
+    )
     _collect(module, tree.body, tc=False)
     return module
 
@@ -1526,7 +1538,8 @@ class _Resolver:
                 self._typeddict_fields(info, node, klass, infos)
         if form in PYDANTIC_FORMS:
             self._pydantic_info(info, node, klass, decor, infos)
-        info.attrs = self._final_attrs(node, klass, raw, decorated=decorated, pydantic=form == "pydantic_dataclass")
+        info.attrs = self._final_attrs(node, klass, raw, decorated=decorated)
+        info.attrs.update({key: _Attr(klass.module, None) for key in info.plain_defaults})
         return info
 
     # ---- generics ----
@@ -1723,28 +1736,20 @@ class _Resolver:
         return attrs
 
     # a decorated dataclass deletes the attribute of a `field(...)` without a `default`, and replaces the others
-    # with their default
+    # with their default; pydantic's `Field(...)` is left here as the class attribute
     def _final_attrs(
-        self, node: ast.ClassDef, klass: _Class, raw: dict[str, _Attr], *, decorated: bool, pydantic: bool
+        self, node: ast.ClassDef, klass: _Class, raw: dict[str, _Attr], *, decorated: bool
     ) -> dict[str, _Attr]:
         if not decorated:
             return raw
         attrs = dict(raw)
-        calls = {"dataclasses.field", *FIELD_CALLS} if pydantic else {"dataclasses.field"}
         for stmt in _plain_statements(node.body):
             if not (isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name)):
                 continue
             key = _mangle(node.name, stmt.target.id)
             value = stmt.value
-            if isinstance(value, ast.Call) and (name := self._external_name(value.func, klass.module)) in calls:
-                if name in FIELD_CALLS:
-                    # pydantic keeps a `Field(...)` without a default as the class attribute, so a redeclaring subclass
-                    # merges it, and turns one with a default into that plain default
-                    kwargs: dict[str, ast.expr] = {}
-                    self._field_keywords(kwargs, value, klass)
-                    if "default" in kwargs:
-                        attrs[key] = _Attr(klass.module, None)
-                elif any(keyword.arg == "default" for keyword in value.keywords):
+            if isinstance(value, ast.Call) and self._external_name(value.func, klass.module) == "dataclasses.field":
+                if any(keyword.arg == "default" for keyword in value.keywords):
                     attrs[key] = _Attr(klass.module, None)
                 else:
                     attrs.pop(key, None)
@@ -1812,6 +1817,9 @@ class _Resolver:
     def _special(self, annotation: ast.expr, module: _Module, *, pydantic: bool = False) -> str | None:
         specials = {"typing.ClassVar": "ClassVar", "dataclasses.InitVar": "InitVar", "dataclasses.KW_ONLY": "KW_ONLY"}
         expr = annotation
+        # the dataclass module matches the annotation's text, which for a postponed quoted annotation starts with a quote
+        if not pydantic and module.postponed and isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+            return None
         for _ in range(MAX_HOPS + 1):
             if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
                 try:
@@ -1873,14 +1881,14 @@ class _Resolver:
                     raise _invalid(msg)
                 case _:
                     info.fields[key] = (
-                        self._pydantic_dataclass_field(stmt, key, klass, inherited)
+                        self._pydantic_dataclass_field(info, stmt, key, klass, inherited)
                         if pydantic
                         else self._dataclass_field(stmt, key, klass, inherited)
                     )
 
     # a pydantic dataclass field reads its `Field(...)` like a model's, and takes a base's default the same way
     def _pydantic_dataclass_field(
-        self, stmt: ast.AnnAssign, key: str, klass: _Class, inherited: list[dict[str, _Attr]]
+        self, info: _Info, stmt: ast.AnnAssign, key: str, klass: _Class, inherited: list[dict[str, _Attr]]
     ) -> _Source | None:
         value: tuple[ast.expr, _Module] | None = (stmt.value, klass.module) if stmt.value is not None else None
         inherited_default = False
@@ -1890,7 +1898,13 @@ class _Resolver:
             else:
                 value = (hit.value, hit.module)
         source = self._pydantic_source(stmt, key, klass, value, dataclass=True)
-        if source is not None and inherited_default:
+        if source is None:
+            return None
+        # pydantic sets a missing or `Field(...)` class attribute to the merged `default`, which a redeclaring subclass
+        # then takes in place of the `Field(...)` and its alias
+        if source.keyword_default and (value is None or self._is_field_call(*value)):
+            info.plain_defaults.add(key)
+        if inherited_default:
             source.default = True
         return source
 
@@ -2023,6 +2037,7 @@ class _Resolver:
         # `Field()` and `Field(...)` stay required
         has_default = plain or "default" in kwargs or "default_factory" in kwargs
         source = self._source(stmt, key, owner, default=has_default)
+        source.keyword_default = "default" in kwargs
         source.pydantic = self._alias(kwargs, key, owner)
         return source
 
