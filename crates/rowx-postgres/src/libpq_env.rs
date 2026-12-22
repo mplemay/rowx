@@ -385,6 +385,18 @@ mod tests {
     }
 
     #[test]
+    fn explicitly_empty_options_beat_the_environment() -> Result<(), Error> {
+        let vars = [("PGOPTIONS", "-c search_path=other")];
+        for dsn in ["options=''", "options=' '", "postgresql://h/db?options="] {
+            let opts = run(dsn, &vars)?;
+            assert!(opts.server_settings.is_empty(), "{dsn}");
+            opts.build()?;
+        }
+        assert_eq!(run("", &vars)?.server_settings.len(), 1);
+        Ok(())
+    }
+
+    #[test]
     fn a_dsn_address_is_not_redirected() -> Result<(), Error> {
         let vars = [("PGHOSTADDR", "10.0.0.9"), ("PGHOST", "envhost")];
         let opts = run("host=h", &vars)?;

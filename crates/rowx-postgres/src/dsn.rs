@@ -135,7 +135,7 @@ impl ConnectOptions {
     }
 
     // for `with_libpq_env`, which must tell what the DSN spells from a default the parser filled in: a
-    // URL with no port stays without one, and `connect_timeout=0` stays set
+    // URL with no port stays without one, and `connect_timeout=0` and an empty `options` stay set
     /// # Errors
     /// As `from_dsn`.
     pub fn from_dsn_as_written(dsn: &str) -> Result<Self, Error> {
@@ -168,11 +168,19 @@ impl ConnectOptions {
             split_key_value(dsn)?
         };
         let timed = pairs.iter().any(|(key, _)| key == "connect_timeout");
+        let optioned = pairs.iter().any(|(key, _)| key == "options");
         for (key, value) in pairs {
             opts.apply(&key, value)?;
         }
         if as_written && timed {
             opts.connect_timeout.get_or_insert(Duration::ZERO);
+        }
+        if as_written
+            && optioned
+            && opts.server_settings.is_empty()
+            && !opts.extra.iter().any(|(key, _)| key == "options")
+        {
+            upsert(&mut opts.extra, "options", String::new());
         }
         Ok(opts)
     }
