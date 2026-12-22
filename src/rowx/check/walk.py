@@ -1,3 +1,4 @@
+import ast
 from fnmatch import translate
 from functools import cache
 from os import walk as os_walk
@@ -327,3 +328,11 @@ def discover_files(config: Config, cwd: Path, paths: list[Path] | None = None, *
             for target in targets:
                 discovery.visit(target, bypass=False, explicit=False)
     return sorted(discovery.found)
+
+
+def parse_expression(text: str) -> ast.expr | None:
+    # deeply nested or huge strings can exhaust the parser
+    try:
+        return ast.parse(text.strip(), mode="eval").body
+    except SyntaxError, ValueError, RecursionError, MemoryError:
+        return None

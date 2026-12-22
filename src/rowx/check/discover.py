@@ -20,6 +20,7 @@ from rowx.check.model import (
     TemplateConcat,
     TemplateFacts,
 )
+from rowx.check.walk import parse_expression
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -493,10 +494,9 @@ class _Finder(ast.NodeVisitor):
     # `X | None`, `Optional[X]` and `"X | None"` are `X`; a union of several non-None types is unknown
     def _without_none(self, annotation: ast.expr) -> ast.expr | None:
         if isinstance(annotation, ast.Constant) and isinstance(annotation.value, str):
-            try:
-                annotation = ast.parse(annotation.value.strip(), mode="eval").body
-            except SyntaxError:
+            if (parsed := parse_expression(annotation.value)) is None:
                 return None
+            annotation = parsed
         members: list[ast.expr] = []
         pending = [annotation]
         while pending:
