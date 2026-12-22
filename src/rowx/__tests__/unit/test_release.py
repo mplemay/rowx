@@ -67,7 +67,9 @@ class _Release(Protocol):
 
     def tag_plan(self, *, head_version: str, parent_version: str, head_sha: str, tag_sha: str | None) -> _Plan: ...
 
-    def changelog_plan(self, *, version: str, tag_commit: str | None) -> _ChangelogPlan: ...
+    def changelog_plan(
+        self, *, version: str, tag_commit: str | None, release_commit: str | None = None
+    ) -> _ChangelogPlan: ...
 
     def replace_top_heading_date(self, text: str, day: str) -> str: ...
 
@@ -201,6 +203,13 @@ def test_changelog_plan_uses_a_virtual_tag_when_the_tag_is_missing() -> None:
     assert plan.through is None
 
 
+def test_changelog_plan_stops_at_the_release_commit_when_the_tag_is_missing() -> None:
+    plan = RELEASE.changelog_plan(version=NEW_VERSION, tag_commit=None, release_commit=OTHER_SHA)
+    assert plan.tag == f"v{NEW_VERSION}"
+    assert plan.rewrite_top_date is True
+    assert plan.through == OTHER_SHA
+
+
 def test_changelog_plan_stops_at_an_older_tag() -> None:
     plan = RELEASE.changelog_plan(version="0.4.2", tag_commit=OTHER_SHA)
     assert plan.tag is None
@@ -262,6 +271,64 @@ def test_virtual_tag_render_matches_the_tagged_commit(tmp_path: Path) -> None:
     after_tag = RELEASE.render_changelog(root)
     assert after_tag == before_commit
     assert f" - {RELEASE_DAY}" in after_tag.split("## [0.1.0]", maxsplit=1)[0]
+
+
+def _set_version(root: Path, version: str) -> None:
+    (root / "pyproject.toml").write_text(f'[project]\nname = "demo"\nversion = "{version}"\n', encoding="utf-8")
+
+
+def _untagged_release_repo(tmp_path: Path) -> tuple[Path, str]:
+    # main is left at the release branch point; release/0.1.1 holds the bumped version and its changelog
+    root = _changelog_repo(tmp_path)
+    (root / "feature.txt").write_text("one\n", encoding="utf-8")
+    _commit(root, "feat: add the first feature", "2026-01-01T12:00:00Z")
+    _git(root, "tag", "v0.1.0")
+    (root / "feature.txt").write_text("two\n", encoding="utf-8")
+    _commit(root, "fix: mend the first feature", "2026-01-02T12:00:00Z")
+    _git(root, "checkout", "-b", "release/0.1.1")
+    _set_version(root, "0.1.1")
+    committed = RELEASE.render_changelog(root, top_date=RELEASE_DAY)
+    (root / "docs" / "changelog.md").write_text(committed, encoding="utf-8")
+    _commit(root, "ci: release 0.1.1", RELEASE_INSTANT)
+    return root, committed
+
+
+def test_untagged_render_ignores_commits_after_the_release_commit(tmp_path: Path) -> None:
+    root, committed = _untagged_release_repo(tmp_path)
+    (root / "feature.txt").write_text("three\n", encoding="utf-8")
+    _commit(root, "feat: add the next feature", "2026-01-10T12:00:00Z")
+    (root / "feature.txt").write_text("four\n", encoding="utf-8")
+    _commit(root, "fix: probe", "2026-01-11T12:00:00Z")
+    assert RELEASE.render_changelog(root) == committed
+
+
+def test_untagged_render_follows_a_release_pull_request_merge(tmp_path: Path) -> None:
+    root, committed = _untagged_release_repo(tmp_path)
+    _git(root, "checkout", "main")
+    (root / "other.txt").write_text("main moved\n", encoding="utf-8")
+    _commit(root, "feat: land while the release is open", "2026-01-04T12:00:00Z")
+    # like the pull request ref: main is the first parent and the release branch the second
+    _git(root, "merge", "--no-ff", "--no-commit", "release/0.1.1")
+    _commit(root, "Merge release/0.1.1 into main", "2026-01-09T12:00:00Z")
+    assert RELEASE.render_changelog(root) == committed
+
+
+def test_untagged_render_matches_a_squash_merged_release(tmp_path: Path) -> None:
+    root, committed = _untagged_release_repo(tmp_path)
+    _git(root, "checkout", "main")
+    _git(root, "merge", "--squash", "release/0.1.1")
+    _commit(root, "ci: release 0.1.1", "2026-01-03T20:00:00Z")
+    (root / "other.txt").write_text("later\n", encoding="utf-8")
+    _commit(root, "feat: add the next feature", "2026-01-10T12:00:00Z")
+    assert RELEASE.render_changelog(root) == committed
+
+
+def test_untagged_render_refuses_a_shallow_clone(tmp_path: Path) -> None:
+    root, _ = _untagged_release_repo(tmp_path)
+    shallow = tmp_path / "shallow"
+    _git(tmp_path, "clone", "--depth", "1", root.as_uri(), str(shallow))
+    with pytest.raises(SystemExit, match="shallow clone"):
+        RELEASE.render_changelog(shallow)
 
 
 def test_render_changelog_wraps_long_entries_like_the_lint_hook(tmp_path: Path) -> None:
