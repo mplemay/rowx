@@ -433,11 +433,23 @@ jobs:
       - examples
       - changelog
     if: always()
+    permissions:
+      actions: read # list the jobs of this run
+      contents: read
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
       - name: Require all CI jobs to succeed
         env:
           ALL_SUCCEEDED: ${{ !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') && !contains(needs.*.result, 'skipped') }}
         run: test "$ALL_SUCCEEDED" = true
+
+      - name: Require every job to have run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/ci-required.sh
 
   tag-release:
     name: Tag release

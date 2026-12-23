@@ -4,7 +4,7 @@ error[invalid-row-type]: `datetime` is imported only under `TYPE_CHECKING` (fiel
 71 | query[Dated](t"select 1")
    |       ^^^^^
    |
-   = note: field defined at <root>/queries.py:25:5
+   = note: field defined at queries.py:25:5
    = help: import `datetime` at runtime
 
 error[invalid-row-type]: `datetime` is imported only under `TYPE_CHECKING` (field "when" of `Aliased`)
@@ -13,8 +13,8 @@ error[invalid-row-type]: `datetime` is imported only under `TYPE_CHECKING` (fiel
 72 | query[Aliased](t"select 1")
    |       ^^^^^^^
    |
-   = note: alias defined at <root>/queries.py:28:1
-   = note: field defined at <root>/queries.py:32:5
+   = note: alias defined at queries.py:28:1
+   = note: field defined at queries.py:32:5
    = help: import `datetime` at runtime
 
 error[unresolved-row-type]: `thirdparty.Model` is defined outside the project

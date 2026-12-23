@@ -709,3 +709,45 @@ async fn parameter_list_over_65535_for_one_placeholder_errors_and_keeps_connecti
 
     schema.drop().await
 }
+
+#[tokio::test]
+async fn a_script_reports_one_count_per_statement() -> TestResult {
+    let Some(schema) = common::fresh_schema().await? else {
+        return Ok(());
+    };
+    let client = schema.connect().await?;
+    let counts = exec::execute_script(
+        &client,
+        "CREATE TABLE sc (v int4); INSERT INTO sc VALUES (1), (2);; SELECT v FROM sc; DELETE FROM sc",
+    )
+    .await
+    .result?;
+    assert_eq!(counts, [0, 2, 2, 2]);
+    for blank in ["", ";;", "-- nothing"] {
+        assert_eq!(
+            exec::execute_script(&client, blank).await.result?,
+            [] as [u64; 0]
+        );
+    }
+    schema.drop().await
+}
+
+#[tokio::test]
+async fn a_failing_script_keeps_nothing_and_leaves_the_client_usable() -> TestResult {
+    let Some(schema) = common::fresh_schema().await? else {
+        return Ok(());
+    };
+    let client = schema.connect().await?;
+    client.batch_execute("CREATE TABLE sc (v int4)").await?;
+    let failed = exec::execute_script(&client, "INSERT INTO sc VALUES (1); SELECT 1 / 0; SELECT 2")
+        .await
+        .result;
+    assert!(matches!(failed, Err(Error::Db { sqlstate, .. }) if &*sqlstate == "22012"));
+    assert_eq!(
+        exec::execute_script(&client, "DELETE FROM sc")
+            .await
+            .result?,
+        [0]
+    );
+    schema.drop().await
+}

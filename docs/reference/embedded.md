@@ -169,8 +169,9 @@ is honoured only when it is `postgres`: the engine has one database, and another
   `min(jobs, distinct statements)`. It needs `[tool.rowx.migrate]` (exit 2 otherwise). There is no drift gate, because
   the database is built from the files.
 - **Directory URL.** The instance is started once, outside connection retries, so a directory that is owned elsewhere
-  fails at once (exit 2). The drift gate runs against its socket DSN (unless `--no-drift-check`), and every query is
-  described on it with **one worker**, whatever `--jobs` says. `--scratch` with a directory URL is a usage error.
+  fails at once (exit 2). The drift gate runs against its socket DSN (unless `--no-drift-check`), and every checked
+  query is described on it with **one worker**, whatever `--jobs` says. `--scratch` with a directory URL is a usage
+  error.
 - **Errors** read as on a server ("the migrations failed on the scratch database: ..."), and every message has the
   socket DSN and its directory redacted.
 - **Interrupts.** A memory run abandons its instances at once. A directory run, on the first Ctrl-C, says that it is

@@ -233,9 +233,7 @@ def run(
         *argv,
     ])
     assert code == 1
-    out = capsys.readouterr().out
-    # the notes name the files by their full path
-    return out.replace(str(tmp_path.resolve()), "<root>").replace(str(tmp_path), "<root>")
+    return capsys.readouterr().out
 
 
 def test_named_rows_text(tmp_path: Path, schema: str, capsys: pytest.CaptureFixture[str]) -> None:

@@ -70,10 +70,10 @@ less precise than the database allows. A `correct` case is a hard-looking shape 
 
 ## Execution limits
 
-- **No multi-statement execution.** A query is one statement. Postgres prepares one statement at a time, so a string
-  with several statements fails at prepare time. Run them as separate queries.
-- **No `command` tag in `QueryResult`.** `QueryResult` carries `rows_affected` only. The tag (`"INSERT 0 5"`) is not
-  exposed by the driver.
+- **Multi-statement scripts are limited.** Only `query_unchecked(...).execute_script` runs several statements
+  ([Scripts](guide/query.md#scripts)). It takes no parameters and returns a count for each statement, no rows.
+- **No `command` tag in `QueryResult`** ([#300](https://github.com/mplemay/rowx/issues/300)). `QueryResult` carries
+  `rows_affected` only. tokio-postgres reduces the tag (`"INSERT 0 5"`) to that count and does not expose the text.
 - **Extension types are verified once per statement.** The owning extension of `citext`, `hstore`, `ltree`, `lquery` and
   `cube` is checked when a statement is prepared. `DROP EXTENSION` or `ALTER EXTENSION` while a connection holds a
   cached statement is not noticed until that statement is prepared again.
@@ -91,8 +91,8 @@ The v1 SQLite backend leaves these out. Each is a decision, not an oversight.
   columns are untyped.
 - **No `JSONB`.** A `JSONB` blob raises `DecodeError`. Store JSON as TEXT.
 - **No WAL on a network filesystem.** A file database is opened in WAL mode, which needs shared memory.
-- **No multi-statement execution at runtime** ([#300](https://github.com/mplemay/rowx/issues/300)). A query is one
-  statement, and `execute` is also refused for a statement that returns rows.
+- **Scripts return no rows.** `execute` and `execute_script` are refused for a statement that returns rows. A script
+  also takes no transaction control, savepoints or `VACUUM`.
 - **Nullability is proven by a rule and the bytecode.** A `NOT NULL` column of a plain table read through `FROM` and
   inner joins is NOT NULL. Any other column, an expression, a view, CTE, subquery, compound select, outer join or
   aggregate, is NOT NULL only when the `EXPLAIN` bytecode proves it ([Nullability](reference/nullability.md#sqlite)).

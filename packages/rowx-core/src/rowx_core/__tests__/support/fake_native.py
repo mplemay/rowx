@@ -71,6 +71,10 @@ class FakeNative:
         self._record("execute", sql, params)
         return self.EXECUTE_RESULT
 
+    async def _execute_script(self, sql: str) -> list[int]:
+        self._record("execute_script", sql)
+        return [self.EXECUTE_RESULT]
+
     async def ping(self) -> None:
         self._record("ping")
 

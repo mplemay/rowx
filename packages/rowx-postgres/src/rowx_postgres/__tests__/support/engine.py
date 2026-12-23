@@ -10,7 +10,7 @@ if TYPE_CHECKING:
 # what a `server` test needs that one embedded session cannot give; a test names exactly one with `needs=`. `auth` is
 # password authentication (the engine is trust-only) and `tcp` is a TCP host and port (the engine has a Unix socket)
 SERVER_NEEDS: Final[frozenset[str]] = frozenset(
-    {"sessions", "cancel", "tls", "create-database", "pg-stat-activity", "timing", "auth", "tcp"},
+    {"sessions", "cancel", "tls", "create-database", "pg-stat-activity", "timing", "auth", "tcp", "copy"},
 )
 # where the embedded engine differs from Postgres; a test names exactly one with `divergence=` (a test that has several
 # causes carries one mark for each), and unmarking it is the fix for that cause (a rowx codec fix, or an engine fix).

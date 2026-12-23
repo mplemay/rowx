@@ -155,3 +155,13 @@ class query[T = None](_BaseQuery[T]):  # ruff: ignore[invalid-class-name]
 
 class query_unchecked[T = None](_BaseQuery[T]):  # ruff: ignore[invalid-class-name]
     _dynamic: ClassVar[bool] = True
+
+    # only here: the checker prepares one statement at a time, so it cannot check a script
+    async def execute_script(self, conn: Executor, /) -> list[QueryResult]:
+        compiled, params = conn.compiler.compile(self._template)
+        # a script goes over a protocol without bind parameters, and a value is never written into the SQL
+        if params:
+            msg = "execute_script takes no interpolated values; run a statement that has them with execute()"
+            raise InterfaceError(msg)
+        counts = await conn._execute_script(compiled.sql)  # ruff: ignore[private-member-access]
+        return [QueryResult(rows_affected=count) for count in counts]
