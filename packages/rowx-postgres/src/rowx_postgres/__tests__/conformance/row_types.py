@@ -1217,6 +1217,9 @@ NEWTYPE_ROWS: Final[list[Row]] = [
     (USER_ID + "T = list[list[UserId]] | list[list[int]]", "InterfaceError", "invalid-row-type"),
     (USER_ID + "T = Range[UserId] | Range[int]", "InterfaceError", "invalid-row-type"),
     (USER_ID + "T = tuple[UserId] | tuple[int]", "InterfaceError", "invalid-row-type"),
+    ("S = NewType('S', str)\nT = dict[S, str | None]", ("scalar", 1, (False,)), "ok"),
+    ("S = NewType('S', str)\nT = dict[S, str | None] | dict[str, str | None]", "InterfaceError", "invalid-row-type"),
+    ("S = NewType('S', str)\nT = dict[S, str | None] | dict[str, S | None]", "InterfaceError", "invalid-row-type"),
     (newtype_chain(16), ("scalar", 1, (False,)), "ok"),
     (newtype_chain(17), "InterfaceError", "unresolved-row-type"),
     (

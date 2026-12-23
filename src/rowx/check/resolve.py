@@ -1618,12 +1618,14 @@ class _Resolver:
         return None
 
     def _eval_hstore(self, elts: list[ast.expr], module: _Module, chain: tuple[tuple[Path, str], ...]) -> _Node:
-        key = _untagged(_to_elem(self._eval(elts[0], module, chain), allow_none=False))
-        value = _untagged(_to_elem(self._eval(elts[1], module, chain), allow_none=False))
-        if key != Elem("str", nullable=False) or value != Elem("str", nullable=True):
+        key = _to_elem(self._eval(elts[0], module, chain), allow_none=False)
+        value = _to_elem(self._eval(elts[1], module, chain), allow_none=False)
+        if _untagged(key) != Elem("str", nullable=False) or _untagged(value) != Elem("str", nullable=True):
             msg = "a dict row type must be `dict[str, str | None]`, the hstore leaf"
             raise _invalid(msg)
-        return _Node((Elem(HSTORE_LEAF, nullable=False),), none=False)
+        # which side a `NewType` is on is part of the type
+        tag = f"{key.tag}, {value.tag}" if key.tag or value.tag else ""
+        return _Node((Elem(HSTORE_LEAF, nullable=False, tag=tag),), none=False)
 
     def _eval_range(self, subtype: ast.expr, module: _Module, chain: tuple[tuple[Path, str], ...]) -> _Node | None:
         # no vocabulary is a miss: the subscript is an ordinary external type
