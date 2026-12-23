@@ -621,6 +621,51 @@ NAMED_ROWS: Final[list[Row]] = [
         validator(("b", ("B",), False, True)),
         "ok",
     ),
+    # a merged `default` replaces the parent's class attribute, so a redeclaration takes neither its alias nor requires it
+    *[
+        (
+            (
+                f"@pydantic.dataclasses.dataclass\nclass P:\n    b: {annotated}\n"
+                "@pydantic.dataclasses.dataclass\nclass T(P):\n    b: int"
+            ),
+            validator(("b", ("b",), False, False)),
+            "ok",
+        )
+        for annotated in (
+            "Annotated[int, Field(alias='B', default=1)] = Field(alias='C')",
+            "Annotated[int, Field(alias='B', default=1)]",
+            "Annotated[int, Field(alias='B', default=1)] = field()",
+        )
+    ],
+    # `init=False` leaves the parent's field out of the row, but its merged `default` still replaces the class attribute
+    *[
+        (
+            (
+                f"@pydantic.dataclasses.dataclass\nclass P:\n    a: int\n    b: {annotated}\n"
+                "@pydantic.dataclasses.dataclass\nclass T(P):\n    b: int"
+            ),
+            validator(f("a"), f("b", required=False)),
+            "ok",
+        )
+        for annotated in (
+            "int = Field(default=1, init=False)",
+            "Annotated[int, Field(init=False, default=1)]",
+            "Annotated[int, Field(default=1)] = Field(init=False)",
+        )
+    ],
+    # pydantic skips a `field(init=False)` without a default, so its `Annotated` default is not taken over
+    (
+        (
+            "@pydantic.dataclasses.dataclass\nclass P:\n    a: int\n"
+            "    b: Annotated[int, Field(default=1)] = field(init=False)\n"
+            "@pydantic.dataclasses.dataclass\nclass T(P):\n    b: int"
+        ),
+        validator(f("a"), f("b")),
+        "ok",
+    ),
+    # the dataclass module matches an annotation's text, so a doubly quoted one is neither a `ClassVar` nor `KW_ONLY`
+    ("CV = ClassVar[int]\n@dataclass\nclass T:\n    a: int\n    b: \"'CV'\"", "InterfaceError", REJECTED),
+    ("K = KW_ONLY\n@dataclass\nclass T:\n    a: int\n    _: \"'K'\"\n    b: int", "InterfaceError", REJECTED),
     # the last of two `model_config` assignments replaces the first
     (
         (
@@ -1196,6 +1241,23 @@ SHARED: Final[str] = (
 CRATE_OF: Final[str] = "@dataclass\nclass Crate(Generic[{param}]):\n    a: {param}\n    b: str\n"
 # a row type in `main.py` that uses type variables defined in other modules, which both sides must read as the same
 # variables however they were imported; a case is its name, its modules and the plan, or REJECTED
+POSTPONED: Final[str] = (
+    "from __future__ import annotations\nfrom dataclasses import KW_ONLY, dataclass\nfrom typing import ClassVar\n"
+)
+# postponed evaluation turns a quoted annotation into a doubly quoted one; `__future__` must come first, so these are
+# whole modules rather than rows after `PRELUDE`
+POSTPONED_CASES: Final[list[ModuleCase]] = [
+    (
+        f"postponed_quoted_{name}",
+        {
+            "models.py": f"{POSTPONED}{alias}\n@dataclass\nclass T:\n    a: int\n    {field}\n    b: int",
+            "main.py": "from models import T",
+        },
+        "InterfaceError",
+    )
+    for name, alias, field in (("classvar", "CV = ClassVar[int]", "c: 'CV'"), ("kw_only", "K = KW_ONLY", "_: 'K'"))
+]
+
 IMPORTED_TYPE_VARIABLE_CASES: Final[list[ModuleCase]] = [
     (
         "from_import",

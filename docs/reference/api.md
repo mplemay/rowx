@@ -117,7 +117,8 @@ from rowx.postgres import RESET_QUERY, ConnectOptions, Connection, Pool, Transac
 The `rowx-postgres` distribution imports the same objects from `rowx_postgres`.
 
 `RESET_QUERY` is
-`RESET SESSION AUTHORIZATION; RESET ALL; SELECT pg_catalog.pg_advisory_unlock_all(); CLOSE ALL; UNLISTEN *; DISCARD TEMP;`.
+`RESET SESSION AUTHORIZATION; RESET ALL; SELECT pg_catalog.pg_advisory_unlock_all(); CLOSE ALL; UNLISTEN *;
+DISCARD TEMP; DISCARD SEQUENCES;`.
 
 `ConnectOptions` is a frozen, slotted, keyword-only dataclass. `password` is omitted from `repr`. `extra` values are
 shown as `'<redacted>'`. `from_dsn` uses the Rust DSN parser. `connect` and `Pool` accept `str | ConnectOptions`.

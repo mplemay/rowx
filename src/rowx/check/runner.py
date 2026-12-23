@@ -572,7 +572,7 @@ def _finding_report(
     if row_type is not None:
         for index in finding.fields:
             defined = row_type.fields[index]
-            notes.append(f"field defined at {defined.path}:{defined.span.line}:{defined.span.col}")
+            notes.append(f"field defined at {defined.path.as_posix()}:{defined.span.line}:{defined.span.col}")
             if defined.generic is not None:
                 notes.append(defined.generic)
     name = columns[finding.column].name if finding.column is not None else None

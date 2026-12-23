@@ -247,7 +247,9 @@ checkout's session state:
 - every setting (`RESET ALL`), custom settings such as `app.tenant` included, and the `search_path`;
 - advisory locks, open cursors and `LISTEN`s;
 - temporary tables (`DISCARD TEMP`). A leftover temp table would shadow an application table of the same name, because
-  `pg_temp` is searched first.
+  `pg_temp` is searched first;
+- sequence state (`DISCARD SEQUENCES`), so `currval()` and `lastval()` do not report another checkout's values. Values
+  preallocated from a sequence with `CACHE` above 1 are dropped with it, which can leave gaps.
 
 It does not remove statements made with SQL-level `PREPARE`, which is unsupported across checkouts. The reset is
 preceded by a `ROLLBACK` when a transaction may be open, and by an idle check when one may not be, so a reset that finds

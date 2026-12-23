@@ -14,6 +14,7 @@ from rowx_postgres import Connection, connect
 from rowx_postgres.__tests__.conformance.row_types import (
     IMPORTED_TYPE_VARIABLE_CASES,
     NAMED_ROWS,
+    POSTPONED_CASES,
     PRELUDE,
     ROWS,
     TYPE_NAME_ROWS,
@@ -179,8 +180,8 @@ def test_the_type_name_of_a_generic_row_is_the_canonical_text(source: str, type_
     assert row_plan(evaluate(source)).type_name == type_name
 
 
-@pytest.mark.parametrize(("name", "files", "expected"), IMPORTED_TYPE_VARIABLE_CASES)
-def test_type_variables_imported_from_other_modules(
+@pytest.mark.parametrize(("name", "files", "expected"), [*IMPORTED_TYPE_VARIABLE_CASES, *POSTPONED_CASES])
+def test_module_cases(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, files: dict[str, str], expected: NamedPlan | str
 ) -> None:
     for filename, source in files.items():

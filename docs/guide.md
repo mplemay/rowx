@@ -1,7 +1,7 @@
 # rowx user guide
 
 rowx is typesafe raw SQL for Python 3.14+, with no ORM. You write SQL as a t-string and say what a row looks like.
-`rowx check` prepares every query against a live PostgreSQL 18 or SQLite database.
+`rowx check` prepares each checked `query` against a live PostgreSQL 18 or SQLite database.
 
 Except [SQLite](guide/sqlite.md), the `python test` blocks in this guide run against a seeded database (users `alice`,
 `bob`, and `carol`, plus `orders`). The test suite sets `DSN`.
