@@ -137,15 +137,17 @@ Python constructor is `packages/rowx-postgres/src/rowx_postgres/_pool.py`, and t
 On release the pool runs `reset_query`, which defaults to `RESET_QUERY`:
 
 ```text
-RESET SESSION AUTHORIZATION; RESET ALL; SELECT pg_catalog.pg_advisory_unlock_all(); CLOSE ALL; UNLISTEN *; DISCARD TEMP;
+RESET SESSION AUTHORIZATION; RESET ALL; SELECT pg_catalog.pg_advisory_unlock_all(); CLOSE ALL; UNLISTEN *; DISCARD TEMP; DISCARD SEQUENCES;
 ```
 
 That drops the previous checkout's advisory locks, cursors, `LISTEN` subscriptions, `SET` values, role, session
-authorization and temporary tables. The batch starts with `RESET SESSION AUTHORIZATION`, which `RESET ALL` does not
-cover, and the unlock is schema-qualified. When rowx believes no transaction is open, an idle guard runs with the
-reset. A custom `reset_query` is a separate round trip. `reset_query=None` sends no reset, and is unsafe when
-untrusted SQL can run on a connection that will be reused. A reset that fails discards the connection.
-`DEALLOCATE ALL` is not part of the reset. The statement cache is per connection and stays.
+authorization, temporary tables and sequence state (`currval()` and `lastval()`). Values that the session preallocated
+from a sequence with `CACHE` above 1 are lost too, which can leave gaps. The batch starts with
+`RESET SESSION AUTHORIZATION`, which `RESET ALL` does not cover, and the unlock is schema-qualified. When rowx believes
+no transaction is open, an idle guard runs with the reset. A custom `reset_query` is a separate round trip.
+`reset_query=None` sends no reset, and is unsafe when untrusted SQL can run on a connection that will be reused. A reset
+that fails discards the connection. `DEALLOCATE ALL` is not part of the reset. The statement cache is per connection and
+stays.
 
 `init` runs once, when the connection is first established. `setup` runs after checkout and before the caller sees
 the connection. `reset` runs before the connection returns to the idle set. A hook that raises discards the

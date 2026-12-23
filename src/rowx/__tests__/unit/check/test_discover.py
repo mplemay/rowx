@@ -1270,3 +1270,100 @@ def test_templatelib_mixed_module_name_keeps_query_diagnostics() -> None:
         """,
     )
     assert rules(result) == ["indirect-query"]
+
+
+def evident_operands(source: str) -> list[bool]:
+    return [concat.evident for concat in run(source).templates.concats]
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        "def g():\n    global x\n    x = 'b'",
+        "def g():\n    x = 'b'\n    def h():\n        nonlocal x\n        x = 'c'",
+    ],
+)
+def test_a_global_or_nonlocal_leaves_an_unrelated_parameter_evident(other: str) -> None:
+    source = f"from string.templatelib import Template\ndef f(x: Template):\n    return t'a' + x\n{other}\n"
+    assert evident_operands(source) == [True]
+
+
+def test_a_global_leaves_a_class_body_name_evident() -> None:
+    source = """
+        class C:
+            x = t"a"
+            y = t"b" + x
+            def m(self):
+                global x
+        """
+    assert evident_operands(source) == [True]
+
+
+def test_a_nonlocal_only_reaches_the_nearest_function_that_binds_the_name() -> None:
+    source = """
+        from string.templatelib import Template
+        x = t"a"
+        def outer(x: Template):
+            def middle():
+                x = t"b"
+                def inner():
+                    nonlocal x
+                    x = "c"
+                return t"d" + x
+            return t"e" + x
+        def reader():
+            return t"f" + x
+        """
+    assert evident_operands(source) == [False, True, True]
+
+
+@pytest.mark.parametrize(
+    "rebind",
+    [
+        "def g():\n    global x\n    x = 'b'",
+        "class C:\n    def g(self):\n        global x\n        x = 'b'",
+    ],
+)
+def test_a_global_still_reaches_the_module_binding(rebind: str) -> None:
+    source = f"x = t'a'\n{rebind}\ndef f():\n    return t'b' + x\n"
+    assert evident_operands(source) == [False]
+
+
+@pytest.mark.parametrize(
+    "rebind",
+    [
+        "def g():\n        nonlocal x\n        x = 'b'",
+        "class C:\n        nonlocal x\n        x = 'b'",
+        "class C:\n        x = 'c'\n        def g(self):\n            nonlocal x\n            x = 'b'",
+        "def g():\n        def h():\n            nonlocal x\n            x = 'b'",
+    ],
+)
+def test_a_nonlocal_still_reaches_the_enclosing_function_binding(rebind: str) -> None:
+    source = f"from string.templatelib import Template\ndef f(x: Template):\n    {rebind}\n    return t'a' + x\n"
+    assert evident_operands(source) == [False]
+
+
+@pytest.mark.parametrize(
+    "use",
+    [
+        "isinstance(x, Template | type(None))",
+        "issubclass(x, Template | type(None))",
+        "isinstance(x, (int, Template | type(None)))",
+        "cast(Template | type(None), x)",
+        "cast(list[Template | type(None)], x)",
+        "d[Template | type(None)]",
+    ],
+)
+def test_a_union_with_a_call_member_keeps_its_other_members_type_level(use: str) -> None:
+    result = run(f"from typing import cast\nfrom string.templatelib import Template\n{use}\n")
+    assert not result.templates.indirect_uses
+    assert not result.templates.calls
+
+
+@pytest.mark.parametrize(
+    "use",
+    ["isinstance(x, Template | type(Template('a')))", "cast(Template | type(Template('a')), x)"],
+)
+def test_a_construction_inside_a_union_member_is_still_recorded(use: str) -> None:
+    result = run(f"from typing import cast\nfrom string.templatelib import Template\n{use}\n")
+    assert [call.name for call in result.templates.calls] == ["Template"]

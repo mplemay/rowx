@@ -364,22 +364,14 @@ def resolver_reports(tmp_path: Path) -> tuple[list[Report], dict[Path, str]]:
     return reports, {path: RESOLVER_SOURCE}
 
 
-def relative(text: str, tmp_path: Path) -> str:
-    for root in (tmp_path.resolve(), tmp_path):
-        prefix = f"{root}{os.sep}"
-        text = text.replace(prefix, "<root>/")
-        text = text.replace(json.dumps(prefix, ensure_ascii=False)[1:-1], "<root>/")
-    return text
-
-
 def test_named_row_resolver_text(tmp_path: Path) -> None:
     reports, sources = resolver_reports(tmp_path)
-    golden("named_rows_resolver.txt", relative(render_text(reports, sources, tmp_path), tmp_path))
+    golden("named_rows_resolver.txt", render_text(reports, sources, tmp_path))
 
 
 def test_named_row_resolver_json(tmp_path: Path) -> None:
     reports, _ = resolver_reports(tmp_path)
-    golden("named_rows_resolver.json.txt", relative(render_json(reports, tmp_path), tmp_path))
+    golden("named_rows_resolver.json.txt", render_json(reports, tmp_path))
 
 
 def test_text_output_strips_control_characters_from_server_text() -> None:

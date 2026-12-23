@@ -25,6 +25,7 @@ from rowx_postgres.__tests__.integration.check.harness import (
     check_case,
     diff,
     parse_markers,
+    scratch_databases_of,
 )
 from rowx_postgres.__tests__.integration.check.test_render import (
     GENERIC_MODELS,
@@ -494,18 +495,13 @@ def scratch_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return tmp_path
 
 
-def _scratch_databases(dsn: str) -> set[str]:
-    with psycopg.connect(dsn, autocommit=True) as conn:
-        rows = conn.execute("SELECT datname FROM pg_database WHERE datname LIKE 'rowx\\_check\\_%'").fetchall()
-    return {row[0] for row in rows}
-
-
 @pytest.fixture
 def no_leftovers() -> Iterator[str]:
     dsn = _dsn()
-    before = _scratch_databases(dsn)
+    # the CLI runs in this process, so only its own scratch databases are this test's; another worker's are live
+    before = scratch_databases_of(dsn, os.getpid())
     yield dsn
-    leaked = _scratch_databases(dsn) - before
+    leaked = scratch_databases_of(dsn, os.getpid()) - before
     assert not leaked, f"scratch databases were not dropped: {sorted(leaked)}"
 
 
@@ -1190,8 +1186,7 @@ def test_rendered_reports_match_the_docker_goldens_at_any_job_count(
     )
     assert (code, err) == (1, "")
     expected = EXPECTED_DIR / (f"{name}.json.txt" if fmt == "json" else f"{name}.txt")
-    shown = out.replace(str(root.resolve()), "<root>").replace(str(root), "<root>")
-    assert shown == expected.read_text(encoding="utf-8")
+    assert out == expected.read_text(encoding="utf-8")
 
 
 @pytest.fixture

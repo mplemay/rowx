@@ -9,7 +9,7 @@ from rowx_postgres._shape import native_shape
 from rowx_postgres._transaction import Transaction
 
 RESET_QUERY: Final[str] = (
-    "RESET SESSION AUTHORIZATION; RESET ALL; SELECT pg_catalog.pg_advisory_unlock_all(); CLOSE ALL; UNLISTEN *; DISCARD TEMP;"
+    "RESET SESSION AUTHORIZATION; RESET ALL; SELECT pg_catalog.pg_advisory_unlock_all(); CLOSE ALL; UNLISTEN *; DISCARD TEMP; DISCARD SEQUENCES;"
 )
 
 if TYPE_CHECKING:

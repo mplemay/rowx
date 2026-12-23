@@ -3,6 +3,7 @@ from typing import TYPE_CHECKING, Final, cast
 import pytest
 from rowx_postgres.__tests__.conformance.row_types import (
     IMPORTED_TYPE_VARIABLE_CASES,
+    POSTPONED_CASES,
     PRELUDE,
     REJECTED,
     ROWS,
@@ -75,10 +76,8 @@ def test_the_type_name_of_a_generic_row_is_the_canonical_text(tmp_path: Path, so
     assert resolution.row_type.type_name == type_name
 
 
-@pytest.mark.parametrize(("name", "files", "expected"), IMPORTED_TYPE_VARIABLE_CASES)
-def test_type_variables_imported_from_other_modules(
-    tmp_path: Path, name: str, files: dict[str, str], expected: NamedPlan | str
-) -> None:
+@pytest.mark.parametrize(("name", "files", "expected"), [*IMPORTED_TYPE_VARIABLE_CASES, *POSTPONED_CASES])
+def test_module_cases(tmp_path: Path, name: str, files: dict[str, str], expected: NamedPlan | str) -> None:
     for filename, source in files.items():
         (tmp_path / filename).write_text(source)
     main = tmp_path / "main.py"
