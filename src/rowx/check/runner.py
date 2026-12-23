@@ -3,6 +3,7 @@ import asyncio
 from collections import Counter, deque
 from contextlib import AsyncExitStack, suppress
 from dataclasses import dataclass, field, replace
+from functools import partial
 from re import DOTALL, IGNORECASE, Pattern, compile as re_compile, escape as re_escape, sub
 from typing import TYPE_CHECKING, Final, Literal
 from urllib.parse import parse_qsl, quote, unquote, urlsplit
@@ -32,7 +33,7 @@ from rowx.check.discover import discover_source, too_deep
 from rowx.check.model import Diagnostic, Rule, Span
 from rowx.check.params import ParamInference
 from rowx.check.render import Report, null_reason_note, strip_controls
-from rowx.check.resolve import ModuleGraph, RowType, resolve_row_type, roots_for
+from rowx.check.resolve import ModuleGraph, RowType, newtype_base, resolve_row_type, roots_for
 from rowx.check.sourcemap import SourceMap, SourceMapper
 
 if TYPE_CHECKING:
@@ -683,7 +684,11 @@ def _file_sites(  # ruff: ignore[too-many-arguments, too-many-positional-argumen
 ) -> tuple[list[Report], list[_Site]]:
     reports: list[Report] = []
     sites: list[_Site] = []
-    inference = ParamInference(result.tree, backend, dsn) if result.tree is not None else None
+    inference = (
+        ParamInference(result.tree, backend, dsn, partial(newtype_base, graph, path, roots))
+        if result.tree is not None
+        else None
+    )
     mapper = SourceMapper(result.source or "", None if backend is None else backend.compiler)
     reports.extend(template_reports(path, result.templates, mapper, inference))
     # one vocabulary load for the file; a URL that cannot be loaded must not reach resolve_row_type

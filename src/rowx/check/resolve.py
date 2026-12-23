@@ -147,6 +147,9 @@ class Elem:
     leaf: str
     nullable: bool
     item: Elem | None = None
+    # which `NewType` a union member is, so that `UserId | int` stays two members, as it is at runtime; `_to_elem`
+    # drops it
+    tag: str = ""
 
 
 @dataclass(slots=True, kw_only=True, frozen=True)
@@ -293,7 +296,16 @@ class _TypeVar:
         return f"{self.module.path}:{self.var}"
 
 
-type _Value = _External | _ModuleRef | _Alias | _Class | _TypeVar
+# `X = NewType("X", base)`: `name` is its `__name__`, and `base` is read in `module`
+@dataclass(slots=True, frozen=True, eq=False)
+class _NewType:
+    module: _Module
+    name: str
+    base: ast.expr
+    chain: tuple[tuple[Path, str], ...]
+
+
+type _Value = _External | _ModuleRef | _Alias | _Class | _TypeVar | _NewType
 
 
 @dataclass(slots=True, frozen=True)
@@ -1152,15 +1164,71 @@ class _Resolver:
             case "class" if isinstance(binding.node, ast.ClassDef):
                 return _Class(module, binding.node, binding.node.name)
             case "call":
-                if (typevar := self._typevar(module, name, binding)) is not None:
-                    self._free.add((module.path, name))
-                    return typevar
-                return self._functional(module, name, binding)
+                return self._call_value(module, name, binding, chain)
             case "other":
                 msg = f"`{name}` is not bound by an import or a type alias"
                 raise _unresolved(msg)
         msg = f"`{name}` is not a type expression"
         raise _invalid(msg)
+
+    # what a name bound to a call is: a type variable, a `NewType` or a functional class
+    def _call_value(self, module: _Module, name: str, binding: _Binding, chain: tuple[tuple[Path, str], ...]) -> _Value:
+        if (typevar := self._typevar(module, name, binding)) is not None:
+            self._free.add((module.path, name))
+            return typevar
+        if (newtype := self._newtype(module, name, binding, chain)) is not None:
+            return newtype
+        return self._functional(module, name, binding)
+
+    # `NewType` from `typing` or `typing_extensions`; None for any other call
+    def _newtype(
+        self, module: _Module, var: str, binding: _Binding, chain: tuple[tuple[Path, str], ...]
+    ) -> _NewType | None:
+        call = binding.node
+        if not isinstance(call, ast.Call) or self._external_name(call.func, module) != "typing.NewType":
+            return None
+        match call.args, call.keywords:
+            case [ast.Constant(value=str() as name), base], [] if not isinstance(base, ast.Starred):
+                return _NewType(module, name, base, chain)
+        msg = f"`{var} = NewType(...)` needs a literal name and a base type, both positional"
+        raise _unresolved(msg)
+
+    def _eval_newtype(self, newtype: _NewType) -> _Node:
+        # the base is evaluated when the module runs, so as in an alias a quoted or `TYPE_CHECKING` name fails
+        in_alias, self._in_alias = self._in_alias, True
+        try:
+            node = self._scoped(newtype.base, newtype.module, newtype.chain, {})
+        except RejectError as reject:
+            message = f"{reject.message} (the base of `NewType` `{newtype.name}`)"
+            raise RejectError(reject.rule, message, help_=reject.help, notes=reject.notes) from None
+        finally:
+            self._in_alias = in_alias
+        match node.members, node.none:
+            case (Elem() as member,), False if member.leaf not in {"any", "list", *NETWORK_MEMBERS}:
+                tag = f"{newtype.module.path}:{newtype.chain[-1][1]}"
+                return _Node((replace(member, tag=tag),), none=False)
+            case (_NamedRef() as member,), _:
+                base = f"the class `{member.klass.name}`"
+            case _:
+                base = f"`{ast.unparse(newtype.base)}`"
+        msg = f"`NewType` `{newtype.name}` is over {base}, which is not a supported leaf"
+        raise _invalid(msg)
+
+    # the dotted name of the class a `NewType` is over, through any chain of them; None when `expr` isn't a `NewType`
+    def newtype_base(self, expr: ast.expr, module: _Module) -> str | None:
+        value = self._resolve_ref(expr, module, ())
+        if not isinstance(value, _NewType):
+            return None
+        for _ in range(MAX_HOPS):
+            base = value.base.value if isinstance(value.base, ast.Subscript) else value.base
+            match self._constructor(self._resolve_ref(base, value.module, value.chain)):
+                case _NewType() as inner:
+                    value = inner
+                case _External(qualname):
+                    return self._normalize(qualname).removeprefix("builtins.")
+                case _:
+                    break
+        return None
 
     # `X = NamedTuple("X", ...)` and `X = TypedDict("X", ...)` are classes; any other call isn't a type expression
     def _functional(self, module: _Module, name: str, binding: _Binding) -> _Value:
@@ -1266,24 +1334,27 @@ class _Resolver:
             msg = f"the annotation {text!r} can't be parsed"
             raise _invalid(msg) from None
 
+    def _eval_external(self, qualname: str) -> _Node:
+        normalized = self._normalize(qualname)
+        if (leaf := LEAVES.get(normalized)) is not None:
+            return _Node((Elem(leaf, nullable=False),), none=False)
+        if normalized in NEUTRAL:
+            return _Node((Elem("any", nullable=False),), none=False)
+        if (selected := self._selected()) is not None and (leaf := selected.value_leaves.get(normalized)) is not None:
+            return _Node((Elem(leaf, nullable=False),), none=False)
+        raise _external_reject(qualname, in_field=self._in_field, known_roots=self._known_roots())
+
     def _eval_value(self, value: _Value) -> _Node:
         match value:
             case _Alias():
                 # a bare generic alias takes its defaults, or is rejected
                 return self._expand_alias(value, _Site((), value.module, {}, value.chain))
             case _External(qualname):
-                normalized = self._normalize(qualname)
-                if (leaf := LEAVES.get(normalized)) is not None:
-                    return _Node((Elem(leaf, nullable=False),), none=False)
-                if normalized in NEUTRAL:
-                    return _Node((Elem("any", nullable=False),), none=False)
-                if (selected := self._selected()) is not None and (
-                    leaf := selected.value_leaves.get(normalized)
-                ) is not None:
-                    return _Node((Elem(leaf, nullable=False),), none=False)
-                raise _external_reject(qualname, in_field=self._in_field, known_roots=self._known_roots())
+                return self._eval_external(qualname)
             case _Class():
                 return _Node((_NamedRef(value),), none=False)
+            case _NewType():
+                return self._eval_newtype(value)
             case _TypeVar():
                 if value.kind == "TypeVar" and value.key in self._env:
                     return self._eval_arg(self._env[value.key])
@@ -1418,7 +1489,7 @@ class _Resolver:
                 return self._parts(arg.expr, arg.module, arg.env, depth + 1)
             case _TypeVar():
                 return [value.name]
-            case _Class():
+            case _Class() | _NewType():
                 return [value.name]
             case _Alias(type_stmt=False) if not self._alias_params(value):
                 return self._parts(value.expr, value.module, {}, depth + 1)
@@ -2648,6 +2719,17 @@ class _Resolver:
             msg = "a tuple can't be combined with `None`"
             raise _invalid(msg)
         return RowType(kind="tuple", elements=member.elems, alias=self.alias)
+
+
+# the class under the `NewType` that `expr` names at module level, for a parameter annotated with it; anything that
+# can't be read is unknown, which is never reported
+def newtype_base(graph: ModuleGraph, path: Path, roots: tuple[Path, ...], expr: ast.expr) -> str | None:
+    if (module := graph.load(path)) is None:
+        return None
+    try:
+        return _Resolver(graph, roots).newtype_base(expr, module)
+    except RejectError:
+        return None
 
 
 def resolve_row_type(

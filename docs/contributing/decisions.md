@@ -109,7 +109,7 @@ The native module is `rowx_postgres._core`. Value types live in `rowx_postgres`.
 | # | Topic | Decision | Why |
 |---|---|---|---|
 | T1 | Target | The set sqlx's `query!` type-checks, as built-in codecs. Records, multiranges, `xml`, `tsvector`, `pg_lsn`, `xid`, `reg*` and `jsonpath` stay unsupported | Bounded scope; records need named row types |
-| T2 | Roadmap item 6 | Ranges, `inet` and `money` become built-in. Overrides and user codecs for domains and composites stay deferred | Built-ins need no override API |
+| T2 | Roadmap item 6 | Ranges, `inet` and `money` become built-in. Type overrides (`AS "col: T"`) and user codecs are **rejected** ([#302](https://github.com/mplemay/rowx/issues/302)): a `NewType` or a `StrEnum` goes in the row type, and a conversion is code on the row | The row type already says what a column becomes; the checker never imports code, so it could only trust a codec's annotations |
 | T3 | `inet`, `cidr` leaves | `IPv4Interface \| IPv6Interface` and `IPv4Network \| IPv6Network`, each one leaf and the only multi-member unions the grammar admits | The stdlib already models both; no new address type |
 | T4 | `macaddr`, `macaddr8` | `str`, lower case, colon separated. `macaddr8` is beyond sqlx | No stdlib type |
 | T5 | Ranges | Historical home `rowx.postgres.Range[T]`. Current home `rowx_postgres.Range[T]`, a frozen dataclass modelled on psycopg; `T` is checked against the subtype; arrays of ranges included | Needs bounds, inclusivity and empty |

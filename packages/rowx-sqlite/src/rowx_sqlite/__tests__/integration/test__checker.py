@@ -8,6 +8,9 @@ from rowx_core.errors import ConnectionBusyError, DatabaseError, InterfaceError
 from rowx_sqlite._checker import SQL_ERROR_HELP, SqliteCheckerSession
 from rowx_sqlite._services import open_checker
 
+from rowx.check.config import Config
+from rowx.check.runner import run_check
+
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
     from pathlib import Path
@@ -251,3 +254,22 @@ async def test_describe_types_a_compound_select_by_every_arm_not_the_first(tmp_p
         assert [(c.type_key, c.nullable) for c in alike.columns] == [("integer", False)]
     finally:
         await session.close()
+
+
+@pytest.mark.asyncio
+async def test_a_newtype_is_checked_as_its_base(tmp_path: Path) -> None:
+    database = tmp_path / "newtype.db"
+    with closing(sqlite3.connect(database)) as connection:
+        connection.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL)")
+    path = tmp_path / "site.py"
+    path.write_text(
+        "from typing import NewType\n"
+        "from rowx import query\n"
+        "UserId = NewType('UserId', int)\n"
+        'query[UserId](t"SELECT id FROM users")\n'
+        'query[UserId](t"SELECT name FROM users")\n'
+    )
+    result = await run_check(Config(root=tmp_path), [path], f"sqlite:///{database}", 1)
+    assert [(report.diagnostic.rule, report.diagnostic.span.line) for report in result.reports] == [
+        ("type-mismatch", 5)
+    ]
