@@ -40,6 +40,9 @@ CANCEL_REQUEST: Final[int] = 80_877_102
 STARTUP_WAIT: Final[float] = 60.0
 WAITED_FOR_A_QUERY: Final[float] = 0.5
 ABANDON_LIMIT: Final[float] = 10.0
+STARTERS: Final[int] = 4
+# the race needs an unlucky interleaving, so one empty cache is not enough to catch it
+EMPTY_CACHES: Final[int] = 5
 
 
 def expect(actual: object, expected: object) -> None:
@@ -136,6 +139,82 @@ def test_the_module_exports_its_versions_and_the_cache_key_inputs() -> None:
     expect(list(rowx_embedded.EXTENSIONS), sorted(rowx_embedded.EXTENSIONS))
     expect_true(rowx_embedded.RUNTIME_VERSION)
     expect(len(rowx_embedded.WASM_SHA256), 64)
+
+
+# --- the engine's user-wide artifact cache ---------------------------------------------------------------------
+
+
+def empty_cache_env(monkeypatch: pytest.MonkeyPatch, home: Path) -> None:
+    # the engine puts its cache under HOME on macOS and under XDG_CACHE_HOME on Linux: never the user's own cache
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(home / ".cache"))
+
+
+def start_together(home: Path, root: Path) -> None:
+    code = (
+        "import sys\n"
+        "import rowx_embedded as e\n"
+        "print('ready', flush=True)\n"
+        "sys.stdin.readline()\n"
+        "e.Instance.start().close()\n"
+        "print('served', flush=True)\n"
+    )
+    children = [spawn(code, root) for _ in range(STARTERS)]
+    try:
+        for child in children:
+            if child.stdout is None:
+                pytest.fail("the child has no pipes")
+            expect(child.stdout.readline().strip(), "ready")
+        # released together, so that they all find the cache empty
+        for child in children:
+            if child.stdin is None:
+                pytest.fail("the child has no pipes")
+            child.stdin.write("\n")
+            child.stdin.flush()
+        outputs = [child.communicate(timeout=STARTUP_WAIT)[0].strip() for child in children]
+    finally:
+        for child in children:
+            child.kill()
+            child.wait()
+    expect(outputs, ["served"] * STARTERS)
+    expect([child.returncode for child in children], [0] * STARTERS)
+    expect_true(list(home.rglob("wasmer-aot")))
+
+
+def test_processes_starting_at_once_against_an_empty_cache_all_succeed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, private_tmp: Path
+) -> None:
+    for attempt in range(EMPTY_CACHES):
+        home = tmp_path / str(attempt)
+        home.mkdir()
+        empty_cache_env(monkeypatch, home)
+        start_together(home, private_tmp)
+        shutil.rmtree(home)
+
+
+def test_extensions_load_without_the_artifact_cache_once_an_instance_has_started(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, private_tmp: Path
+) -> None:
+    empty_cache_env(monkeypatch, tmp_path)
+    # startup loads every artifact, so the lock it holds does not have to cover any later statement
+    code = (
+        "import shutil\n"
+        "from pathlib import Path\n"
+        "import psycopg\n"
+        "import rowx_embedded as e\n"
+        "with e.Instance.start() as db:\n"
+        f"    caches = list(Path({str(tmp_path)!r}).rglob('wasmer-aot'))\n"
+        "    for cache in caches:\n"
+        "        shutil.rmtree(cache)\n"
+        "    with psycopg.connect(db.dsn, autocommit=True) as conn:\n"
+        "        for name in e.EXTENSIONS:\n"
+        "            if name != 'auto_explain':\n"
+        "                conn.execute(f'CREATE EXTENSION IF NOT EXISTS \"{name}\" CASCADE')\n"
+        "    print(len(caches), any(cache.exists() for cache in caches))\n"
+    )
+    result = python(code, private_tmp)
+    expect(result.returncode, 0)
+    expect(result.stdout.strip(), "1 False")
 
 
 # --- start and close in memory --------------------------------------------------------------------------------
