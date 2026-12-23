@@ -6,8 +6,8 @@ import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-import psycopg
 import pytest
+from rowx_postgres.__tests__.integration.check.harness import scratch_databases_of
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -50,8 +50,11 @@ def commit(root: Path, source: str, migration: str) -> str:
     return git(root, "rev-parse", "HEAD")
 
 
-def run_compat(root: Path, base: str, head: str, dsn: str | None = None) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true]
+# the process id is recorded in `pids` so the caller can name the scratch databases that process made
+def run_compat(
+    root: Path, base: str, head: str, dsn: str | None = None, pids: list[int] | None = None
+) -> subprocess.CompletedProcess[str]:
+    proc = subprocess.Popen(  # ruff: ignore[subprocess-without-shell-equals-true]
         [
             str(Path(sys.executable).parent / "rowx"),
             "check-compat",
@@ -63,10 +66,14 @@ def run_compat(root: Path, base: str, head: str, dsn: str | None = None) -> subp
             dsn or os.environ["ROWX_TEST_DSN"],
         ],
         cwd=root,
-        capture_output=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
-        check=False,
     )
+    if pids is not None:
+        pids.append(proc.pid)
+    out, err = proc.communicate()
+    return subprocess.CompletedProcess(proc.args, proc.returncode, out, err)
 
 
 ROLLOUT_NAMES = ("base_sql", "head_sql", "base_source", "head_source", "status", "direction")
@@ -219,12 +226,9 @@ def test_incomplete_runs(tmp_path: Path, schema: str, source: str, migration: st
     (tmp_path / "pyproject.toml").write_text("[tool.rowx.migrate]\n", encoding="utf-8")
     (tmp_path / "migrations").mkdir()
     revision = commit(tmp_path, source, migration)
-    with psycopg.connect(os.environ["ROWX_TEST_DSN"], autocommit=True) as conn:
-        before = set(conn.execute("SELECT datname FROM pg_database WHERE datname LIKE 'rowx\\_check\\_%'").fetchall())
-    result = run_compat(tmp_path, revision, revision)
-    with psycopg.connect(os.environ["ROWX_TEST_DSN"], autocommit=True) as conn:
-        after = set(conn.execute("SELECT datname FROM pg_database WHERE datname LIKE 'rowx\\_check\\_%'").fetchall())
-    assert after == before
+    pids: list[int] = []
+    result = run_compat(tmp_path, revision, revision, pids=pids)
+    assert scratch_databases_of(os.environ["ROWX_TEST_DSN"], pids[0]) == set()
     assert result.returncode == 2, result.stdout + result.stderr
     assert expected in result.stdout + result.stderr
     assert "compatible checked subset" not in result.stdout
@@ -239,14 +243,11 @@ def test_cleanup_after_second_schema_fails(tmp_path: Path, schema: str) -> None:
     source = "from rowx import query\nquery[int](t'SELECT 1')"
     base = commit(tmp_path, source, "SELECT 1")
     head = commit(tmp_path, source, "SELECT nonexistent_function()")
-    with psycopg.connect(os.environ["ROWX_TEST_DSN"], autocommit=True) as conn:
-        before = set(conn.execute("SELECT datname FROM pg_database WHERE datname LIKE 'rowx\\_check\\_%'").fetchall())
-    result = run_compat(tmp_path, base, head)
-    with psycopg.connect(os.environ["ROWX_TEST_DSN"], autocommit=True) as conn:
-        after = set(conn.execute("SELECT datname FROM pg_database WHERE datname LIKE 'rowx\\_check\\_%'").fetchall())
+    pids: list[int] = []
+    result = run_compat(tmp_path, base, head, pids=pids)
     assert result.returncode == 2
     assert head in result.stderr
-    assert after == before
+    assert scratch_databases_of(os.environ["ROWX_TEST_DSN"], pids[0]) == set()
 
 
 @pytest.mark.server(needs="create-database")

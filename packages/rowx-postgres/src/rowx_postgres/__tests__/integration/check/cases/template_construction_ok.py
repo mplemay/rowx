@@ -96,3 +96,25 @@ def private_function_from_a_private_module(char: str) -> bool:
 def compare_with_the_class(value: object) -> bool:
     name = type(value).__name__
     return type(value) is Template or type(value) is not string.templatelib.Template or bool(name)
+
+
+def unrelated_global_and_nonlocal(spec: Template) -> None:
+    t"a" + spec
+
+
+def declares_a_global_of_the_same_name() -> None:
+    global spec  # ruff: ignore[global-statement]
+    spec = "b"
+
+
+def declares_a_nonlocal_of_the_same_name() -> None:
+    spec = "b"
+
+    def rebinds() -> None:
+        nonlocal spec
+        spec = "c"
+
+
+def mixed_unions(x: object) -> bool:
+    cast(Template | type(None), x)  # ruff: ignore[runtime-cast-value]  # ty: ignore[invalid-type-form]
+    return isinstance(x, Template | type(None))
