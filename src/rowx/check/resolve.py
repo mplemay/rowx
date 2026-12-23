@@ -147,8 +147,8 @@ class Elem:
     leaf: str
     nullable: bool
     item: Elem | None = None
-    # which `NewType` a union member is, so that `UserId | int` stays two members, as it is at runtime; `_to_elem`
-    # drops it
+    # which `NewType` this is, so that `UserId | int` and `list[UserId] | list[int]` stay two members, as they are at
+    # runtime; `_untagged` drops it once the row type is read
     tag: str = ""
 
 
@@ -948,7 +948,11 @@ def _to_elem(node: _Node, *, allow_none: bool) -> Elem:
     if member.leaf in NETWORK_MEMBERS:
         msg = f"`{member.leaf}` is only valid as the pair `{_pair_of(member.leaf)}`"
         raise _invalid(msg)
-    return Elem(member.leaf, nullable=node.none, item=member.item)
+    return replace(member, nullable=node.none)
+
+
+def _untagged(elem: Elem) -> Elem:
+    return replace(elem, tag="", item=None if elem.item is None else _untagged(elem.item))
 
 
 def _class_key(klass: _Class) -> ClassKey:
@@ -1589,8 +1593,8 @@ class _Resolver:
         return None
 
     def _eval_hstore(self, elts: list[ast.expr], module: _Module, chain: tuple[tuple[Path, str], ...]) -> _Node:
-        key = _to_elem(self._eval(elts[0], module, chain), allow_none=False)
-        value = _to_elem(self._eval(elts[1], module, chain), allow_none=False)
+        key = _untagged(_to_elem(self._eval(elts[0], module, chain), allow_none=False))
+        value = _untagged(_to_elem(self._eval(elts[1], module, chain), allow_none=False))
         if key != Elem("str", nullable=False) or value != Elem("str", nullable=True):
             msg = "a dict row type must be `dict[str, str | None]`, the hstore leaf"
             raise _invalid(msg)
@@ -1606,7 +1610,7 @@ class _Resolver:
             listed = ", ".join(f"`{leaf}`" for leaf in leaves)
             msg = f"`Range[{inner.leaf}]` isn't a range subtype; use one of {listed}"
             raise _invalid(msg)
-        return _Node((Elem(leaves[inner.leaf], nullable=False),), none=False)
+        return _Node((Elem(leaves[inner.leaf], nullable=False, tag=inner.tag),), none=False)
 
     # ---- named row types ----
 
@@ -2640,7 +2644,8 @@ class _Resolver:
         self._in_field = True
         try:
             expr, override = self._strip_field(source.annotation, source.module)
-            elem = _to_elem(self._scoped(expr, source.module, (), self._field_env(owner, source)), allow_none=True)
+            node = self._scoped(expr, source.module, (), self._field_env(owner, source))
+            elem = _untagged(_to_elem(node, allow_none=True))
         except RejectError as reject:
             notes = [f"field defined at {source.module.path.as_posix()}:{span.line}:{span.col}"]
             if owner.generic is not None:
@@ -2712,13 +2717,13 @@ class _Resolver:
             return self._named_row(member.klass, member.site)
         if isinstance(member, _Tuple):
             return self._tuple_row(node, member)
-        return RowType(kind="scalar", elements=(_to_elem(node, allow_none=False),), alias=self.alias)
+        return RowType(kind="scalar", elements=(_untagged(_to_elem(node, allow_none=False)),), alias=self.alias)
 
     def _tuple_row(self, node: _Node, member: _Tuple) -> RowType:
         if node.none:
             msg = "a tuple can't be combined with `None`"
             raise _invalid(msg)
-        return RowType(kind="tuple", elements=member.elems, alias=self.alias)
+        return RowType(kind="tuple", elements=tuple(map(_untagged, member.elems)), alias=self.alias)
 
 
 # the class under the `NewType` that `expr` names at module level, for a parameter annotated with it; anything that
