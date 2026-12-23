@@ -81,6 +81,12 @@ class Pipeline:
             self._conn._note_failure()  # ruff: ignore[private-member-access]
             raise
 
+    # a script is answered as one message with a sync of its own, so it cannot share the statements' responses
+    @staticmethod
+    async def _execute_script(*_args: object, **_kwargs: object) -> list[int]:
+        msg = "a pipeline cannot run a script; run its statements one by one with execute()"
+        raise InterfaceError(msg)
+
     async def __aenter__(self) -> Self:
         if self._entered:
             msg = "a pipeline can only be entered once"

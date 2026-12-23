@@ -9,7 +9,7 @@ from rowx_core.errors import ConnectionBusyError, DatabaseError, InterfaceError
 from rowx_postgres import Connection, connect
 from rowx_postgres._core import _cancel_requests_sent
 
-from rowx import query
+from rowx import query, query_unchecked
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -207,7 +207,7 @@ def test_cancelling_the_wait_at_the_end_of_the_scope_cancels_what_runs() -> None
     asyncio.run(asyncio.wait_for(body(), LIMIT))
 
 
-def test_a_pipeline_refuses_use_outside_its_scope_and_streaming() -> None:
+def test_a_pipeline_refuses_use_outside_its_scope_streaming_and_scripts() -> None:
     async def body() -> None:
         async with scripted() as (_, conn):
             pipe = conn.pipeline()
@@ -218,6 +218,10 @@ def test_a_pipeline_refuses_use_outside_its_scope_and_streaming() -> None:
                 assert not pipe.closed
                 with pytest.raises(InterfaceError, match="cannot stream"):
                     await anext(query[int](t"rows").fetch(pipe))
+                with pytest.raises(InterfaceError, match="cannot run a script"):
+                    await query_unchecked(t"one; two").execute_script(pipe)
+                with pytest.raises(ConnectionBusyError):
+                    await query_unchecked(t"one; two").execute_script(conn)
                 with pytest.raises(ConnectionBusyError):
                     async with conn.pipeline():
                         pass

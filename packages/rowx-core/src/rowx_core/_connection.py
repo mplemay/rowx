@@ -44,6 +44,7 @@ class NativeConnection[S](Protocol):
     ) -> StreamHandle: ...
 
     async def _execute(self, sql: str, params: list[object]) -> int: ...
+    async def _execute_script(self, sql: str) -> list[int]: ...
     async def ping(self) -> None: ...
     async def close(self) -> None: ...
     def detach(self) -> None: ...
@@ -139,6 +140,15 @@ class BaseConnection[I: NativeConnection[Any], S]:
     async def _execute(self, sql: str, params: list[object]) -> int:
         try:
             return await self._impl._execute(sql, params)  # ruff: ignore[private-member-access]
+        except ConnectionBusyError:
+            raise
+        except BaseException:
+            self._note_failure()
+            raise
+
+    async def _execute_script(self, sql: str) -> list[int]:
+        try:
+            return await self._impl._execute_script(sql)  # ruff: ignore[private-member-access]
         except ConnectionBusyError:
             raise
         except BaseException:

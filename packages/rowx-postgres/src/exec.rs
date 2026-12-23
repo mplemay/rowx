@@ -7,9 +7,9 @@ use rowx_core::error::CoreError;
 use rowx_core::row_shape::Mapping;
 use rowx_core::state::State;
 use rowx_postgres::cancel::{self, Cancel, Hook};
-use rowx_postgres::conn::opens_transaction;
+use rowx_postgres::conn::{may_open_transaction, opens_transaction};
 use rowx_postgres::error::Error;
-use rowx_postgres::exec::{self, Raw, Shape};
+use rowx_postgres::exec::{self, Raw, ScriptRun, Shape};
 use rowx_postgres::pool::{PgManager, is_stale_plan, reset_batches};
 use rowx_postgres::{Row, Type};
 use rowx_py_core::exec::watch;
@@ -269,6 +269,72 @@ pub async fn run_execute(
         .map_err(|e| PgError(e.into()))?
         .map_err(|e| access.fail(&cancel.state, e))?;
     Ok(count)
+}
+
+/// # Errors
+/// `ConnectionBusyError`/`InterfaceError` when the connection cannot be claimed.
+pub fn execute_script<'py>(
+    py: Python<'py>,
+    cancel: &Cancel,
+    access: &Access,
+    sql: String,
+) -> PyResult<Bound<'py, PyAny>> {
+    let claim = access
+        .claim(&cancel.state)
+        .map_err(|e| to_py_err(py, &e.into()))?;
+    let cancel = cancel.clone();
+    let access = access.clone();
+    let hook = Hook::new(claim);
+    let watched = hook.clone();
+    let future = future_into_py(py, async move {
+        run_execute_script(cancel, access, hook, sql).await
+    })?;
+    watch(&future, watched)?;
+    Ok(future)
+}
+
+/// The asynchronous half of `execute_script`.
+///
+/// # Errors
+/// Any error a statement raises, mapped to its Python exception.
+pub async fn run_execute_script(
+    cancel: Cancel,
+    access: Access,
+    hook: Hook,
+    sql: String,
+) -> PyResult<Vec<u64>> {
+    access
+        .reserve(&cancel.state, &hook)
+        .await
+        .map_err(PgError::from)?;
+    let inner = Arc::clone(&cancel.backend.conn);
+    let state = Arc::clone(&cancel.state);
+    let pending = cancel::spawn(&cancel, &hook, async move {
+        if may_open_transaction(&sql) {
+            state.mark_maybe_in_txn();
+        }
+        let mut conn = inner.lock().await;
+        let run = match conn.client() {
+            Ok(client) => exec::execute_script(client, &sql).await,
+            Err(e) => ScriptRun {
+                result: Err(e),
+                desynced: false,
+            },
+        };
+        if run.desynced {
+            conn.abandon();
+            state.mark_broken();
+            return run.result;
+        }
+        conn.settled(run.result)
+    })
+    .map_err(|e| PgError(e.into()))?;
+    let counts = pending
+        .wait()
+        .await
+        .map_err(|e| PgError(e.into()))?
+        .map_err(|e| access.fail(&cancel.state, e))?;
+    Ok(counts)
 }
 
 /// Runs `sql` as a simple query (`ping`, `reset`). With `reset`, a `ROLLBACK` goes first when the

@@ -268,6 +268,29 @@ impl Pool {
         Ok(future)
     }
 
+    #[pyo3(name = "_execute_script")]
+    fn execute_script<'py>(&self, py: Python<'py>, sql: String) -> PyResult<Bound<'py, PyAny>> {
+        self.check_process(py)?;
+        let pool = self.inner.clone();
+        let hook = Hook::default();
+        let watched = hook.clone();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&cancelled);
+        let future = future_into_py(py, async move {
+            let pooled = acquire(&pool).await.map_err(pool_error)?;
+            if flag.load(Ordering::Acquire) {
+                return Err(pool_error(CoreError::Closed));
+            }
+            let core = Arc::new(Core::pooled(&pool, &pooled).map_err(pool_error)?);
+            let result = exec::run_execute_script(core, hook, sql).await;
+            drop(pooled);
+            result
+        })?;
+        watch(&future, watched)?;
+        watch_flag(&future, cancelled)?;
+        Ok(future)
+    }
+
     // the argument list is fixed by Executor._stream in packages/rowx-core/src/rowx_core/_executor.py
     #[allow(clippy::too_many_arguments)]
     #[pyo3(name = "_stream")]

@@ -210,6 +210,11 @@ impl Connection {
         exec::execute(py, &self.cancel, &self.access, params, sql)
     }
 
+    #[pyo3(name = "_execute_script")]
+    fn execute_script<'py>(&self, py: Python<'py>, sql: String) -> PyResult<Bound<'py, PyAny>> {
+        exec::execute_script(py, &self.cancel, &self.access, sql)
+    }
+
     fn ping<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         exec::simple(py, &self.cancel, &self.access, Some(String::new()), false)
     }

@@ -2097,8 +2097,8 @@ def test_a_generic_alias_note_names_the_definition_and_the_arguments(tmp_path: P
     assert alias is not None
     path = tmp_path / "main.py"
     assert alias.notes() == (
-        f"alias defined at {path}:2:1",
-        f"generic alias `Pair` defined at {path}:1:1, with A = int, B = str | None",
+        f"alias defined at {path.as_posix()}:2:1",
+        f"generic alias `Pair` defined at {path.as_posix()}:1:1, with A = int, B = str | None",
     )
 
 
@@ -2109,7 +2109,8 @@ def test_a_plain_alias_of_type_variables_is_a_generic_alias(tmp_path: Path) -> N
     alias = row_type(resolution).alias
     assert alias is not None
     assert (
-        alias.notes()[-1] == f"generic alias `Pair` defined at {tmp_path / 'main.py'}:4:1, with B = int, A = str | None"
+        alias.notes()[-1]
+        == f"generic alias `Pair` defined at {(tmp_path / 'main.py').as_posix()}:4:1, with B = int, A = str | None"
     )
 
 
@@ -2142,7 +2143,10 @@ def test_a_rejection_inside_a_substituted_field_names_the_class_and_the_argument
     diagnostic = resolution.diagnostic
     assert diagnostic is not None
     assert 'field "a" of `Crate[int | str]`' in diagnostic.message
-    assert diagnostic.notes[-1] == f"`Crate` is generic, defined at {tmp_path / 'main.py'}:3:1, with X = int | str"
+    assert (
+        diagnostic.notes[-1]
+        == f"`Crate` is generic, defined at {(tmp_path / 'main.py').as_posix()}:3:1, with X = int | str"
+    )
 
 
 def alias_chain(length: int, body: str, final: str = "int") -> str:

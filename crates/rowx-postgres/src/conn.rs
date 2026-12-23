@@ -252,6 +252,17 @@ impl Connection {
         Ok(())
     }
 
+    /// Gives up on a connection whose protocol state is unknown. The task is aborted, not awaited: a
+    /// graceful close waits for responses that may never come.
+    pub fn abandon(&mut self) {
+        self.broken.store(true, Ordering::Release);
+        self.cache.clear();
+        self.client = None;
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+
     // idempotent: the client drops first so the server sees a clean terminate, then the task is awaited
     pub async fn close(&mut self) {
         self.cache.clear();
@@ -375,6 +386,27 @@ pub fn opens_transaction(sql: &str) -> bool {
     matches!(word.as_str(), "BEGIN" | "START" | "SAVEPOINT")
 }
 
+/// Whether `sql` holds no statement at all.
+#[must_use]
+pub fn is_blank(sql: &str) -> bool {
+    first_code(sql) == Some("")
+}
+
+/// Whether any statement of a script may open a transaction.
+///
+/// This only looks for the keywords, so a match inside a literal or a function body counts too; the
+/// cost of that is a `ROLLBACK` the server ignores.
+#[must_use]
+pub fn may_open_transaction(script: &str) -> bool {
+    script
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .any(|word| {
+            ["BEGIN", "START", "SAVEPOINT"]
+                .iter()
+                .any(|keyword| word.eq_ignore_ascii_case(keyword))
+        })
+}
+
 // block comments nest in Postgres; `after` starts just past the opening `/*`
 fn skip_block_comment(after: &str) -> Option<&str> {
     let mut depth = 1_usize;
@@ -397,7 +429,10 @@ fn skip_block_comment(after: &str) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Taint, begin_sql, opens_transaction, release_savepoint_sql, savepoint_sql};
+    use super::{
+        Taint, begin_sql, is_blank, may_open_transaction, opens_transaction, release_savepoint_sql,
+        savepoint_sql,
+    };
     use crate::error::Drift;
 
     fn observed(taint: &Taint, encoding: &str, strings: &str) {
@@ -522,6 +557,37 @@ mod tests {
             ";-- BEGIN\nSELECT 1",
         ] {
             assert!(!opens_transaction(sql), "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_blank_script_holds_no_statement() {
+        for sql in [
+            "",
+            " \n\t",
+            ";;",
+            "-- note",
+            "/* a /* b */ c */ ;",
+            "; -- x\n ;",
+        ] {
+            assert!(is_blank(sql), "{sql:?}");
+        }
+        for sql in ["SELECT 1", ";SELECT 1", "/* open", "/* a /* b */", "\u{a0}"] {
+            assert!(!is_blank(sql), "{sql:?}");
+        }
+    }
+
+    #[test]
+    fn a_script_that_names_a_transaction_keyword_may_open_one() {
+        for sql in [
+            "SELECT 1; BEGIN",
+            "select 1;start transaction",
+            "x; SAVEPOINT a",
+        ] {
+            assert!(may_open_transaction(sql), "{sql}");
+        }
+        for sql in ["SELECT 1; COMMIT", "SELECT begin_at, restart FROM t", ""] {
+            assert!(!may_open_transaction(sql), "{sql}");
         }
     }
 }

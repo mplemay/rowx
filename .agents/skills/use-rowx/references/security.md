@@ -12,7 +12,7 @@ application allowlists the name. Quoting is not an allowlist. Use a `StrEnum` fo
 `RESET_QUERY` entirely, so keep every part you rely on. The default is `RESET_QUERY`:
 
 ```text
-RESET SESSION AUTHORIZATION; RESET ALL; SELECT pg_catalog.pg_advisory_unlock_all(); CLOSE ALL; UNLISTEN *; DISCARD TEMP;
+RESET SESSION AUTHORIZATION; RESET ALL; SELECT pg_catalog.pg_advisory_unlock_all(); CLOSE ALL; UNLISTEN *; DISCARD TEMP; DISCARD SEQUENCES;
 ```
 
 Pairs are in [Pool reset](../rules/reset.md).
