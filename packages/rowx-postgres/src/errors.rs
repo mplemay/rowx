@@ -78,6 +78,28 @@ impl From<PgError> for PyErr {
     }
 }
 
+/// The error of work that also runs Python, which is already an exception when it is not the driver's.
+#[derive(Debug)]
+pub struct CallError(PyErr);
+
+impl From<Error> for CallError {
+    fn from(err: Error) -> Self {
+        Self(PgError(err).into())
+    }
+}
+
+impl From<PyErr> for CallError {
+    fn from(err: PyErr) -> Self {
+        Self(err)
+    }
+}
+
+impl From<CallError> for PyErr {
+    fn from(err: CallError) -> Self {
+        err.0
+    }
+}
+
 #[must_use]
 pub fn interface_error(py: Python<'_>, message: &str) -> PyErr {
     shared::interface_error(py, message)

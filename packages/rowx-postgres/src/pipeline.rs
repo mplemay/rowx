@@ -11,7 +11,7 @@ use rowx_py_core::exec::on_cancel;
 use rowx_py_core::row::{Layout, nullable_mask};
 
 use crate::codec;
-use crate::errors::{PgError, to_py_err};
+use crate::errors::{CallError, PgError, to_py_err};
 use crate::exec::{Access, AccessExt, FetchArgs, driver_shape, fail_named, fetched};
 use crate::named::RowShape;
 
@@ -60,7 +60,8 @@ impl Pipeline {
             shape,
         };
         let layout = Layout::new(args.scalar, args.mask.as_deref());
-        let named = args.shape.as_ref().map(|shape| shape.clone_ref(py));
+        let state = Arc::clone(&self.cancel.state);
+        let access = self.access.clone();
         // submitted now rather than when first awaited, which fixes the order of the statements
         let call = self
             .inner
@@ -74,20 +75,19 @@ impl Pipeline {
                     args.arity,
                 );
                 let encode = |types: &[Type]| codec::encode_all(&params, types);
-                session.fetch(&args.sql, &shape, encode).await
+                let (rows, mapping) = session
+                    .fetch(&args.sql, &shape, encode)
+                    .await
+                    .map_err(|e| fail_named(&access, &state, e, args.shape.as_ref()))?;
+                // inside the submitted work, so a row that cannot be built fails the pipeline even
+                // when nobody waits for it
+                let built = fetched(&rows, mapping.as_ref(), args.shape.as_ref(), layout)?;
+                Ok::<_, CallError>(built)
             })
             .map_err(|e| to_py_err(py, &e))?;
         // the Rust future is dropped late, so a cancelled caller is recorded when asyncio says so
         let abandon = call.abandon_handle();
-        let state = Arc::clone(&self.cancel.state);
-        let access = self.access.clone();
-        let future = future_into_py(py, async move {
-            let (rows, mapping) = call
-                .wait()
-                .await
-                .map_err(|e| fail_named(&access, &state, e, named.as_ref()))?;
-            fetched(&rows, mapping.as_ref(), named.as_ref(), layout)
-        })?;
+        let future = future_into_py(py, async move { Ok(call.wait().await?) })?;
         on_cancel(&future, move || abandon.abandon())?;
         Ok(future)
     }

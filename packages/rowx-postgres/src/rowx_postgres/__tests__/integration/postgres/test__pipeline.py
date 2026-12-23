@@ -1,10 +1,11 @@
 import asyncio
+import time
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Final
 
 import pytest
-from rowx_core.errors import ConnectionBusyError, DatabaseError, InterfaceError
+from rowx_core.errors import ConnectionBusyError, DatabaseError, InterfaceError, RowConstructError
 from rowx_postgres import Connection, ConnectOptions, Pool, connect
 
 from rowx import query
@@ -140,6 +141,36 @@ def test_a_failure_nobody_awaited_still_rolls_the_transaction_back(schema: str) 
         with pytest.raises(DatabaseError):
             await calls[0]
         assert await query[int](t"SELECT 1").one(conn) == 1
+
+    run_with_one(schema, body)
+
+
+@dataclass
+class Picky:
+    id: int
+
+    def __post_init__(self) -> None:
+        # slow enough for the scope to be left while the row is being built
+        time.sleep(0.2)
+        msg = "no"
+        raise ValueError(msg)
+
+
+def test_a_row_nobody_awaited_that_cannot_be_built_rolls_the_transaction_back(schema: str) -> None:
+    async def body(conn: Connection) -> None:
+        calls: list[asyncio.Task[object]] = []
+
+        async def work() -> None:
+            async with conn.transaction() as tx, tx.pipeline() as pipe:
+                await query(t"INSERT INTO users (name) VALUES ('lost')").execute(pipe)
+                calls.append(asyncio.create_task(query[Picky](t"SELECT 1 AS id").one(pipe)))
+                await asyncio.sleep(0)
+
+        with pytest.raises(InterfaceError, match="was rolled back"):
+            await work()
+        with pytest.raises(RowConstructError):
+            await calls[0]
+        assert await names(conn) == []
 
     run_with_one(schema, body)
 

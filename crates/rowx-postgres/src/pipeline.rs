@@ -94,27 +94,27 @@ impl Abandon {
 
 /// A submitted statement; dropping it before it resolves abandons it.
 #[derive(Debug)]
-pub struct Call<T> {
-    result: oneshot::Receiver<Result<T, Error>>,
+pub struct Call<T, E = Error> {
+    result: oneshot::Receiver<Result<T, E>>,
     abandon: Abandon,
 }
 
-impl<T> Call<T> {
+impl<T, E: From<Error>> Call<T, E> {
     #[must_use]
     pub fn abandon_handle(&self) -> Abandon {
         self.abandon.clone()
     }
 
     /// # Errors
-    /// The statement's error, or `Interface` when its task died.
-    pub async fn wait(mut self) -> Result<T, Error> {
-        (&mut self.result)
-            .await
-            .unwrap_or_else(|_| Err(Error::Interface("the operation task stopped".to_owned())))
+    /// The error of the submitted work, or `Interface` when its task died.
+    pub async fn wait(mut self) -> Result<T, E> {
+        (&mut self.result).await.unwrap_or_else(|_| {
+            Err(Error::Interface("the operation task stopped".to_owned()).into())
+        })
     }
 }
 
-impl<T> Drop for Call<T> {
+impl<T, E> Drop for Call<T, E> {
     fn drop(&mut self) {
         self.abandon.abandon();
     }
@@ -328,15 +328,17 @@ impl Pipeline {
         Teardown(Arc::clone(&self.scope))
     }
 
-    /// Starts `work` in a task of its own. Statements are sent in the order of these calls.
+    /// Starts `work` in a task of its own. Statements are sent in the order of these calls. The
+    /// pipeline is not over before `work` is, and any error of `work` counts as a failure in it.
     ///
     /// # Errors
     /// `Closed` on a closed connection, `Interface` once the pipeline has ended.
-    pub fn submit<T, F, Fut>(&self, work: F) -> Result<Call<T>, Error>
+    pub fn submit<T, E, F, Fut>(&self, work: F) -> Result<Call<T, E>, Error>
     where
         T: Send + 'static,
+        E: Send + 'static,
         F: FnOnce(Session) -> Fut + Send + 'static,
-        Fut: Future<Output = Result<T, Error>> + Send,
+        Fut: Future<Output = Result<T, E>> + Send,
     {
         if self.cancel.state.is_closed() {
             return Err(CoreError::Closed.into());
