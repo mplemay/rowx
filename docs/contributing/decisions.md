@@ -67,7 +67,7 @@ The native module is `rowx_postgres._core`. Value types live in `rowx_postgres`.
 | Q1 | `one`, `optional`, `all`, `fetch` and `execute`; a hard rename of `fetch_one`/`fetch_all`, with no aliases | sqlx's operation set under shorter names; 0.1.0 is unreleased |
 | Q2 | `one` returns the first row; extra rows are not an error | Matches sqlx `fetch_one` |
 | Q3 | `execute` returns `QueryResult(rows_affected)`, with no command tag | Room for more metadata; tokio-postgres doesn't expose the tag |
-| Q4 | No `many`/`fetch_many`; `RowStream.result` carries the `QueryResult` | Postgres prepares one statement at a time; sqlx deprecated `fetch_many` (launchbadge/sqlx#3108) |
+| Q4 | No `many`/`fetch_many`; `RowStream.result` carries the `QueryResult`; **amended (#300):** `query_unchecked.execute_script` runs a script over the simple protocol (SQLite: statement by statement, in one transaction) and returns a count for each statement, no rows | Postgres prepares one statement at a time; sqlx deprecated `fetch_many` (launchbadge/sqlx#3108); typed rows over the text protocol would need a second set of codecs |
 | Q5 | `fetch` returns an async iterator that is also an optional async context manager; the claim happens at the first `__anext__` | Plain `async for` stays simple; a stream that is never iterated holds nothing |
 | Q6 | Early exit drains; only task cancellation sends a CancelRequest | sqlx drains to `ReadyForQuery`; a cancel would roll back `… RETURNING` DML |
 | Q7 | `optional` on a nullable scalar is documented, not checked | asyncpg `fetchval` and SQLAlchemy `scalar_one_or_none` behave the same |

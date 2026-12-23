@@ -301,6 +301,10 @@ class NativePool:
         self.events.append(f"execute {sql}")
         return 1
 
+    async def _execute_script(self, sql: str) -> list[int]:
+        self.events.append(f"script {sql}")
+        return [1]
+
 
 type Conn = BaseConnection[NativeConn, object]
 type Impl = BasePool[Conn, NativeConn, object, NativePool, str]
@@ -539,10 +543,11 @@ def test_queries_go_straight_to_the_native_pool_without_hooks() -> None:
     async def body() -> None:
         assert await pool._fetch(*FETCH_ARGS) == [1]
         assert await pool._execute("e", []) == 1
+        assert await pool._execute_script("x") == [1]
         pool._stream(*STREAM_ARGS)
 
     asyncio.run(body())
-    assert native.events == ["fetch f None", "execute e", "stream s"]
+    assert native.events == ["fetch f None", "execute e", "script x", "stream s"]
 
 
 def test_queries_go_through_a_checked_out_connection_with_hooks() -> None:
@@ -553,8 +558,16 @@ def test_queries_go_through_a_checked_out_connection_with_hooks() -> None:
         assert await pool._fetch(*FETCH_ARGS) == [1]
         # the result comes from the checked-out connection (`FakeNative`), not from the native pool, which would give 1
         assert await pool._execute("e", []) == FakeNative.EXECUTE_RESULT
+        assert await pool._execute_script("x") == [FakeNative.EXECUTE_RESULT]
         assert isinstance(pool._stream(*STREAM_ARGS), BasePooledStream)
 
     asyncio.run(body())
     # a stream checks out only on its first batch
-    assert native.events == ["acquire None", "release n1 True", "acquire None", "release n2 True"]
+    assert native.events == [
+        "acquire None",
+        "release n1 True",
+        "acquire None",
+        "release n2 True",
+        "acquire None",
+        "release n3 True",
+    ]
