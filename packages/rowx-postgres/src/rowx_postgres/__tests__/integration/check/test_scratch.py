@@ -15,6 +15,7 @@ import pytest
 from psycopg.conninfo import make_conninfo
 from rowx_core.lifecycle import ORPHAN_AGE_SECONDS, make_tag
 from rowx_postgres import connect
+from rowx_postgres.__tests__.integration.check.harness import scratch_databases_of
 from rowx_postgres._core import create_database, drop_database, list_databases
 from rowx_postgres._services import PostgresAdmin, PostgresMigrations
 
@@ -119,9 +120,8 @@ def test_a_scratch_database_is_tagged_while_it_exists(server_dsn: str, tmp_path:
     assert scratch.name not in scratch_names(server_dsn)
 
 
-def new_scratch(dsn: str, before: set[str]) -> str | None:
-    found = scratch_names(dsn) - before
-    return next(iter(found), None)
+def new_scratch(dsn: str, pid: int) -> str | None:
+    return next(iter(scratch_databases_of(dsn, pid)), None)
 
 
 # the test polls the server while the child it started holds a session, so the two compete for the one an instance has
@@ -134,7 +134,6 @@ def test_sigint_drops_the_scratch_database_and_exits_two(server_dsn: str, tmp_pa
     # holds the run inside the scratch build, with its database already created
     (migrations / "1_slow.sql").write_text(SLOW_MIGRATION, encoding="utf-8")
     (tmp_path / "q.py").write_text(CLEAN_QUERY, encoding="utf-8")
-    before = scratch_names(server_dsn)
     rowx = Path(sys.executable).parent / "rowx"
     proc = subprocess.Popen(  # ruff: ignore[subprocess-without-shell-equals-true]
         [str(rowx), "check", "q.py", "--database-url", server_dsn, "--scratch"],
@@ -148,17 +147,17 @@ def test_sigint_drops_the_scratch_database_and_exits_two(server_dsn: str, tmp_pa
         deadline = time.monotonic() + POLL_LIMIT
         name = None
         while name is None and proc.poll() is None and time.monotonic() < deadline:
-            name = new_scratch(server_dsn, before)
+            name = new_scratch(server_dsn, proc.pid)
         assert name is not None, "the scratch database never appeared in pg_database"
         proc.send_signal(signal.SIGINT)
         out, err = proc.communicate(timeout=POLL_LIMIT)
         # read before the cleanup below, which would otherwise hide a database the run failed to drop
-        left = scratch_names(server_dsn)
+        left = scratch_databases_of(server_dsn, proc.pid)
     finally:
         if proc.poll() is None:
             proc.kill()
             proc.communicate()
-        for leaked in scratch_names(server_dsn) - before:
+        for leaked in scratch_databases_of(server_dsn, proc.pid):
             drop_now(server_dsn, leaked)
     assert proc.returncode == 2
     assert not out
