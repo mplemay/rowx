@@ -9,7 +9,7 @@ from rowx_postgres._vocab import LeafName, TypeKey
 from rowx.check.compare import ColumnDesc, DescribeDesc, Finding, compare, compare_param, compare_param_result
 from rowx.check.model import Span
 from rowx.check.params import ParamName, ParamType
-from rowx.check.resolve import Elem, NamedField, RowType
+from rowx.check.resolve import Elem, NamedField, RowType, StrEnumLeaf
 
 if TYPE_CHECKING:
     from rowx_core.backend import CheckerBackend
@@ -805,3 +805,38 @@ def test_the_json_keys_come_from_the_backend() -> None:
     assert run_with(PG_RULES, row, col("jsonb")) == []
     backend = replace(PG_RULES, json_keys=frozenset())
     assert rules(run_with(backend, row, col("jsonb"))) == ["type-mismatch"]
+
+
+def mood(*values: str, nullable: bool = False) -> Elem:
+    return Elem("StrEnum", nullable=nullable, enum=StrEnumLeaf("Mood", values))
+
+
+LABELS: Final[tuple[str, ...]] = ("sad", "ok")
+
+
+def test_a_str_enum_matches_an_enum_whose_labels_it_covers() -> None:
+    column = col("enum", enum_labels=LABELS)
+    assert run(scalar(mood("sad", "ok", "extra")), column) == []
+    array = col("array", element_key="enum", enum_labels=LABELS)
+    assert run(scalar(Elem("list", nullable=False, item=mood("ok", "sad"))), array) == []
+
+
+def test_a_str_enum_lists_the_labels_it_has_no_member_for() -> None:
+    column = ColumnDesc(name="c", type_name="mood", type_key="enum", nullable=False, enum_labels=LABELS)
+    [finding] = run(scalar(mood("other")), column)
+    assert finding.rule == "type-mismatch"
+    assert finding.message == (
+        "column 1 \"c\": the enum \"mood\" has labels that `Mood` has no member for: `'sad'`, `'ok'`"
+    )
+
+
+def test_a_str_enum_does_not_read_text() -> None:
+    [finding] = run(scalar(mood("a")), col("text"))
+    assert (finding.rule, finding.help) == (
+        "type-mismatch",
+        "`Mood` only reads a PostgreSQL enum column; annotate `str`",
+    )
+
+
+def test_str_still_reads_an_enum() -> None:
+    assert run(scalar(Elem("str", nullable=False)), col("enum", enum_labels=LABELS)) == []

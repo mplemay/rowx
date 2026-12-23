@@ -117,6 +117,20 @@ SCOPE_TYPES: Final[
     ast.GeneratorExp,
 )
 
+ENUM_DECORATORS: Final[frozenset[str]] = frozenset({"enum.unique", "enum.verify", "typing.final"})
+ENUM_METHOD_DECORATORS: Final[frozenset[str]] = frozenset({
+    "builtins.property",
+    "builtins.classmethod",
+    "builtins.staticmethod",
+})
+# what a `StrEnum` may not define: each changes which strings are members or what a member's value is
+ENUM_OVERRIDES: Final[frozenset[str]] = frozenset({
+    "_missing_",
+    "_generate_next_value_",
+    "__new__",
+    "__init__",
+})
+
 type RowKind = Literal["none", "scalar", "tuple", "named"]
 type BindingKind = Literal["import", "from", "alias", "class", "call", "invalid", "other"]
 type RowForm = Literal["positional", "keyword", "dict", "validator"]
@@ -141,15 +155,23 @@ DEF_TYPES: Final[tuple[type[ast.FunctionDef], type[ast.AsyncFunctionDef], type[a
 MIN_ANNOTATED: Final[int] = 2
 
 
-# `leaf` is a supported leaf, "list" (with `item`), "any" (`Any` and `object`) or "none" (a tuple element `None`)
+# a `StrEnum` as read statically: its name and the values of its members
+@dataclass(slots=True, frozen=True)
+class StrEnumLeaf:
+    name: str
+    values: tuple[str, ...]
+
+
+# `leaf` is a supported leaf, "StrEnum" (with `enum`), "list" (with `item`), "any" (`Any` and `object`) or "none" (a tuple element `None`)
 @dataclass(slots=True, frozen=True)
 class Elem:
     leaf: str
     nullable: bool
     item: Elem | None = None
-    # which `NewType` a union member is, so that `UserId | int` stays two members, as it is at runtime; `_to_elem`
-    # drops it
+    # which `NewType` or `StrEnum` a union member is, so that `UserId | int` stays two members, as it is at runtime;
+    # `_to_elem` drops it
     tag: str = ""
+    enum: StrEnumLeaf | None = None
 
 
 @dataclass(slots=True, kw_only=True, frozen=True)
@@ -948,7 +970,7 @@ def _to_elem(node: _Node, *, allow_none: bool) -> Elem:
     if member.leaf in NETWORK_MEMBERS:
         msg = f"`{member.leaf}` is only valid as the pair `{_pair_of(member.leaf)}`"
         raise _invalid(msg)
-    return Elem(member.leaf, nullable=node.none, item=member.item)
+    return Elem(member.leaf, nullable=node.none, item=member.item, enum=member.enum)
 
 
 def _class_key(klass: _Class) -> ClassKey:
@@ -1204,7 +1226,7 @@ class _Resolver:
         finally:
             self._in_alias = in_alias
         match node.members, node.none:
-            case (Elem() as member,), False if member.leaf not in {"any", "list", *NETWORK_MEMBERS}:
+            case (Elem() as member,), False if member.leaf not in {"any", "list", "StrEnum", *NETWORK_MEMBERS}:
                 tag = f"{newtype.module.path}:{newtype.chain[-1][1]}"
                 return _Node((replace(member, tag=tag),), none=False)
             case (_NamedRef() as member,), _:
@@ -1240,6 +1262,9 @@ class _Resolver:
             func = self._resolve_ref(call.func, module, ())
         except RejectError:
             func = None
+        if isinstance(func, _External) and func.qualname == "enum.StrEnum":
+            msg = f"`{name} = StrEnum(...)` isn't read; declare `{name}` as a class"
+            raise _unresolved(msg)
         if not isinstance(func, _External) or self._normalize(func.qualname) not in FUNCTIONAL:
             msg = f"`{name}` is not a type expression"
             raise _invalid(msg)
@@ -1352,7 +1377,7 @@ class _Resolver:
             case _External(qualname):
                 return self._eval_external(qualname)
             case _Class():
-                return _Node((_NamedRef(value),), none=False)
+                return self._eval_class(value)
             case _NewType():
                 return self._eval_newtype(value)
             case _TypeVar():
@@ -1607,6 +1632,128 @@ class _Resolver:
             msg = f"`Range[{inner.leaf}]` isn't a range subtype; use one of {listed}"
             raise _invalid(msg)
         return _Node((Elem(leaves[inner.leaf], nullable=False),), none=False)
+
+    # ---- StrEnum ----
+
+    # a class is a `StrEnum` leaf, another `Enum` (rejected), or else a named row type
+    def _eval_class(self, klass: _Class) -> _Node:
+        if not (bases := self._enum_bases(klass, set())):
+            return _Node((_NamedRef(klass),), none=False)
+        if "enum.StrEnum" not in bases:
+            msg = f"`{klass.name}` is an `Enum` that isn't a `StrEnum`; only `enum.StrEnum` subclasses are supported"
+            raise _invalid(msg)
+        if not (values := tuple(dict.fromkeys(self._enum_values(klass, set())))):
+            msg = f"`{klass.name}` is a `StrEnum` that has no members"
+            raise _invalid(msg)
+        tag = f"{klass.module.path}:{klass.node.lineno}:{klass.node.col_offset}"
+        leaf = StrEnumLeaf(klass.name, values)
+        return _Node((Elem("StrEnum", nullable=False, tag=tag, enum=leaf),), none=False)
+
+    def _base_value(self, base: ast.expr, klass: _Class) -> _Value | None:
+        target = base.value if isinstance(base, ast.Subscript) else base
+        if not isinstance(target, ast.Name | ast.Attribute):
+            return None
+        try:
+            return self._ref(target, klass.module)
+        except RejectError:
+            # an unreadable base is reported by whichever path reads the class next
+            return None
+
+    # the `enum` classes among the bases of `klass`, followed through project classes
+    def _enum_bases(self, klass: _Class, seen: set[ClassKey]) -> set[str]:
+        found: set[str] = set()
+        if not isinstance(klass.node, ast.ClassDef) or _class_key(klass) in seen:
+            return found
+        seen.add(_class_key(klass))
+        for base in klass.node.bases:
+            match self._base_value(base, klass):
+                case _External(qualname) if qualname.startswith("enum."):
+                    found.add(qualname)
+                case _Class() as parent:
+                    found |= self._enum_bases(parent, seen)
+        return found
+
+    # the values of the members, or a rejection of whatever in the class can't be read
+    def _enum_values(self, klass: _Class, seen: set[ClassKey]) -> list[str]:
+        node = klass.node
+        if not isinstance(node, ast.ClassDef) or _class_key(klass) in seen:
+            msg = f"the `StrEnum` `{klass.name}` can't be read statically"
+            raise _unresolved(msg)
+        seen.add(_class_key(klass))
+        if node.keywords:
+            msg = f"`{klass.name}` takes class keywords, so its members can't be known"
+            raise _invalid(msg)
+        for decorator in node.decorator_list:
+            func = decorator.func if isinstance(decorator, ast.Call) else decorator
+            if self._external_name(func, klass.module) not in ENUM_DECORATORS:
+                msg = f"the decorator `{ast.unparse(func)}` on `{klass.name}` is unknown, so its members can't be known"
+                raise _invalid(msg)
+        values: list[str] = []
+        for base in node.bases:
+            match self._base_value(base, klass):
+                case _External("enum.StrEnum"):
+                    pass
+                case _Class() as parent if "enum.StrEnum" in self._enum_bases(parent, set()):
+                    values.extend(self._enum_values(parent, seen))
+                case _:
+                    msg = f"`{klass.name}` has the base `{ast.unparse(base)}`, which is not a `StrEnum`"
+                    raise _invalid(msg)
+        for stmt in _plain_statements(node.body):
+            values.extend(self._enum_statement(stmt, klass))
+        return values
+
+    # the values one statement of a `StrEnum` body adds
+    def _enum_statement(self, stmt: ast.stmt, klass: _Class) -> list[str]:
+        match stmt:
+            case ast.Pass() | ast.Expr(value=ast.Constant()) | ast.AnnAssign(value=None, target=ast.Name()):
+                return []
+            case ast.FunctionDef() | ast.AsyncFunctionDef():
+                self._enum_method(stmt, klass)
+                return []
+            case ast.Assign(targets=targets, value=value) if all(isinstance(target, ast.Name) for target in targets):
+                return self._enum_member([t.id for t in targets if isinstance(t, ast.Name)], value, klass)
+            case ast.AnnAssign(target=ast.Name(id=name), value=ast.expr() as value):
+                return self._enum_member([name], value, klass)
+        msg = f"the body of the `StrEnum` `{klass.name}` has a statement that can't be read statically"
+        raise _unresolved(msg)
+
+    def _enum_method(self, stmt: ast.FunctionDef | ast.AsyncFunctionDef, klass: _Class) -> None:
+        if stmt.name in ENUM_OVERRIDES:
+            msg = f"`{klass.name}` overrides `{stmt.name}`, so its members can't be known"
+            raise _invalid(msg)
+        for decorator in stmt.decorator_list:
+            # `@name.setter` of a property
+            if isinstance(decorator, ast.Attribute) and decorator.attr in {"setter", "deleter"}:
+                continue
+            if self._external_name(decorator, klass.module) not in ENUM_METHOD_DECORATORS:
+                msg = f"the decorator on `{klass.name}.{stmt.name}` may make it a member, so it can't be read"
+                raise _unresolved(msg)
+
+    def _enum_member(self, names: list[str], value: ast.expr, klass: _Class) -> list[str]:
+        dunder = [name for name in names if name.startswith("__") and name.endswith("__")]
+        if (override := next((name for name in dunder if name in ENUM_OVERRIDES), None)) is not None:
+            msg = f"`{klass.name}` overrides `{override}`, so its members can't be known"
+            raise _invalid(msg)
+        # a dunder or private name is never a member
+        members = [name for name in names if not name.startswith("__")]
+        if not members:
+            return []
+        if (
+            reserved := next((name for name in members if name.startswith("_") and name.endswith("_")), None)
+        ) is not None:
+            msg = f"`{klass.name}` sets `{reserved}`, so its members can't be known"
+            raise _invalid(msg)
+        match value:
+            case ast.Constant(value=str() as text):
+                return [text]
+            case ast.Call(func=func):
+                match self._external_name(func, klass.module), value.args, value.keywords:
+                    case "enum.auto", [], []:
+                        return [members[0].lower()]
+                    case "enum.nonmember", _, _:
+                        return []
+        msg = f"the value of `{klass.name}.{members[0]}` isn't a string literal or `auto()`"
+        raise _unresolved(msg)
 
     # ---- named row types ----
 

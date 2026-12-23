@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
+use crate::plain::{PlainFlag, PlainShape, plain};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 use pyo3_async_runtimes::tokio::future_into_py;
@@ -21,7 +22,6 @@ use tokio::sync::Mutex;
 
 use crate::errors::{Failure, SqliteError, to_py_err};
 use crate::exec::{self, Depth, FetchArgs};
-use crate::named::RowShape;
 use crate::stream::{RowStream, StreamArgs};
 
 /// How a call reaches its connection.
@@ -255,19 +255,19 @@ impl Connection {
         py: Python<'py>,
         sql: String,
         params: &Bound<'py, PyList>,
-        mask: Option<Vec<u8>>,
+        mask: Option<Vec<PlainFlag>>,
         scalar: bool,
         limit_one: bool,
         arity: Option<usize>,
-        shape: Option<Py<RowShape>>,
+        shape: Option<PlainShape>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let args = FetchArgs {
             sql,
-            mask,
+            mask: mask.map(plain),
             scalar,
             limit_one,
             arity,
-            shape,
+            shape: shape.map(|shape| shape.0),
         };
         exec::fetch(py, &self.core, params, args)
     }
@@ -280,19 +280,19 @@ impl Connection {
         py: Python<'_>,
         sql: String,
         params: &Bound<'_, PyList>,
-        mask: Option<Vec<u8>>,
+        mask: Option<Vec<PlainFlag>>,
         scalar: bool,
         arity: Option<usize>,
         batch_size: usize,
-        shape: Option<Py<RowShape>>,
+        shape: Option<PlainShape>,
     ) -> PyResult<RowStream> {
         let args = StreamArgs {
             sql,
-            mask,
+            mask: mask.map(plain),
             scalar,
             arity,
             batch_size,
-            shape,
+            shape: shape.map(|shape| shape.0),
         };
         RowStream::new(py, &self.core, params, args)
     }

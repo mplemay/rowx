@@ -91,6 +91,8 @@ PACKAGE_CASES: Final[list[PackageCase]] = [
 
 def _render_elem(elem: Elem) -> str:
     match elem.leaf:
+        case "StrEnum" if elem.enum is not None:
+            base = elem.enum.name
         case "any":
             return "Any"
         case "none":

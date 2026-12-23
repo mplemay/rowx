@@ -10,9 +10,9 @@ if TYPE_CHECKING:
 
     from rowx_core._connection import BaseConnection
     from rowx_core._executor import StreamHandle
-    from rowx_core._rowplan import ShapeSpec
+    from rowx_core._rowplan import ColumnFlag, ShapeSpec
 
-type StreamArgs[S] = tuple[str, list[object], Sequence[int] | None, bool, int | None, int, ShapeSpec | S | None]
+type StreamArgs[S] = tuple[str, list[object], Sequence[ColumnFlag] | None, bool, int | None, int, ShapeSpec | S | None]
 type Hook[C] = Callable[[C], Awaitable[None]]
 
 DEFAULT_MAX_SIZE: Final[int] = 10
@@ -66,7 +66,7 @@ class StreamOpener[S](Protocol):
         self,
         sql: str,
         params: list[object],
-        mask: Sequence[int] | None,
+        mask: Sequence[ColumnFlag] | None,
         scalar: bool,  # ruff: ignore[boolean-type-hint-positional-argument]
         arity: int | None,
         batch_size: int,
@@ -215,7 +215,7 @@ class NativePool[N: PooledNative, S](Protocol):
         self,
         sql: str,
         params: list[object],
-        mask: Sequence[int] | None,
+        mask: Sequence[ColumnFlag] | None,
         scalar: bool,  # ruff: ignore[boolean-type-hint-positional-argument]
         limit_one: bool,  # ruff: ignore[boolean-type-hint-positional-argument]
         arity: int | None,
@@ -225,7 +225,7 @@ class NativePool[N: PooledNative, S](Protocol):
         self,
         sql: str,
         params: list[object],
-        mask: Sequence[int] | None,
+        mask: Sequence[ColumnFlag] | None,
         scalar: bool,  # ruff: ignore[boolean-type-hint-positional-argument]
         arity: int | None,
         batch_size: int,
@@ -398,7 +398,7 @@ class BasePool[C: BaseConnection[Any, Any], N: PooledNative, S, P: NativePool[An
         self,
         sql: str,
         params: list[object],
-        mask: Sequence[int] | None,
+        mask: Sequence[ColumnFlag] | None,
         scalar: bool,  # ruff: ignore[boolean-type-hint-positional-argument]
         limit_one: bool,  # ruff: ignore[boolean-type-hint-positional-argument]
         arity: int | None,
@@ -413,7 +413,7 @@ class BasePool[C: BaseConnection[Any, Any], N: PooledNative, S, P: NativePool[An
         self,
         sql: str,
         params: list[object],
-        mask: Sequence[int] | None,
+        mask: Sequence[ColumnFlag] | None,
         scalar: bool,  # ruff: ignore[boolean-type-hint-positional-argument]
         arity: int | None,
         batch_size: int,

@@ -1,5 +1,6 @@
 import asyncio
 from dataclasses import dataclass
+from enum import StrEnum
 from string.templatelib import Interpolation, Template
 from typing import TYPE_CHECKING, NamedTuple, NewType, TypedDict
 
@@ -580,3 +581,26 @@ async def test_a_newtype_is_accepted_wherever_its_base_is(conn: Connection) -> N
     assert await query[UserId](t"SELECT id FROM users WHERE id = {wanted}").one(conn) == wanted
     assert await query[Keyed](t"SELECT id, name FROM users WHERE id = {wanted}").one(conn) == Keyed(wanted, "grace")
     assert await query[tuple[UserId | None, str]](t"SELECT NULL, 'a'").one(conn) == (None, "a")
+
+
+class Mood(StrEnum):
+    SAD = "sad"
+
+
+@dataclass
+class Feeling:
+    mood: Mood
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "row_type",
+    [Mood, Mood | None, tuple[int, Mood], list[Mood], Feeling],
+    ids=["scalar", "optional", "tuple", "list", "named"],
+)
+async def test_a_str_enum_is_refused(conn: Connection, row_type: object) -> None:
+    statement = query[row_type](t"SELECT 'sad' AS mood")  # ty: ignore[invalid-type-form]
+    with pytest.raises(InterfaceError, match=r"`Mood` is a `StrEnum`.*SQLite has no enum type; annotate `str`"):
+        await statement.all(conn)
+    with pytest.raises(InterfaceError, match="SQLite has no enum type"):
+        _ = [row async for row in statement.fetch(conn)]

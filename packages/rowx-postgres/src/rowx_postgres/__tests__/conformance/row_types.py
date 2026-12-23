@@ -10,12 +10,14 @@ PRELUDE: Final[str] = """\
 import collections
 import datetime
 import decimal
+import enum
 import ipaddress
 import pydantic
 import typing
 import typing_extensions
 import uuid
 from dataclasses import KW_ONLY, InitVar, dataclass, field
+from enum import Enum, IntEnum, StrEnum, auto, unique
 from pydantic import AliasChoices, BaseModel, ConfigDict, AnyUrl, Field, PositiveInt, RootModel, SecretStr, model_validator
 from rowx_postgres import Box, Circle, Cube, Interval, Line, LineSegment, Money, Path, Point, Polygon, Range
 from typing import Annotated, Any, ClassVar, Literal, NamedTuple, NewType, NotRequired, Optional, Protocol, ReadOnly, Required, TypeVar, TypedDict, Union
@@ -1237,10 +1239,96 @@ NEWTYPE_ROWS: Final[list[Row]] = [
 ]
 ROWS.extend(NEWTYPE_ROWS)
 
+MOOD: Final[str] = "class Mood(StrEnum):\n    HAPPY = 'happy'\n    SAD = auto()\n"
+
+
+def str_enum(body: str, *, head: str = "class E(StrEnum):") -> str:
+    return f"{head}\n{body}\nT = E"
+
+
+SCALAR: Final[Plan] = ("scalar", 1, (False,))
+
+STR_ENUM_ROWS: Final[list[Row]] = [
+    (MOOD + "T = Mood", SCALAR, "ok"),
+    (MOOD + "T = Mood | None", ("scalar", 1, (True,)), "ok"),
+    (MOOD + "T = Optional[Annotated[Mood, 1]]", ("scalar", 1, (True,)), "ok"),
+    (MOOD + "T = tuple[Mood, list[Mood | None]]", ("tuple", 2, (False, False)), "ok"),
+    (MOOD + "type A = Mood\nT = tuple[A, A | None]", ("tuple", 2, (False, True)), "ok"),
+    (MOOD + "T = list[list[Mood]] | None", ("scalar", 1, (True,)), "ok"),
+    (
+        str_enum("    A = 'a'\n    C = D = 'c'", head="@enum.unique\nclass E(enum.StrEnum):").replace("C = D", "C"),
+        SCALAR,
+        "ok",
+    ),
+    (str_enum("    A = enum.auto()\n    B: str = 'b'\n    C = 'b'"), SCALAR, "ok"),
+    (
+        str_enum(
+            "    '''Doc.'''\n    A = 'a'\n    __slots__ = ()\n    skipped = enum.nonmember(1)\n"
+            "    def f(self) -> str:\n        return self\n    @property\n    def g(self) -> int:\n        return 1\n"
+            "    @classmethod\n    def h(cls) -> None: ...\n    @staticmethod\n    def i() -> None: ..."
+        ),
+        SCALAR,
+        "ok",
+    ),
+    (
+        "class Base(StrEnum):\n    def f(self) -> None: ...\n" + str_enum("    A = 'a'", head="class E(Base):"),
+        SCALAR,
+        "ok",
+    ),
+    (
+        MOOD + "@dataclass\nclass T:\n    a: Mood\n    b: Mood | None\n    c: Annotated[list[Mood], 1]",
+        keyword(f("a"), f("b", nullable=True), f("c")),
+        "ok",
+    ),
+    (MOOD + "class T(NamedTuple):\n    a: Mood", positional(f("a")), "ok"),
+    (MOOD + "class T(TypedDict):\n    a: NotRequired[Mood]", dict_form(f("a", required=False)), "ok"),
+    (MOOD + "class T(BaseModel):\n    a: Mood", validator(f("a")), "ok"),
+    (MOOD + "@pydantic.dataclasses.dataclass\nclass T:\n    a: Mood", validator(f("a")), "ok"),
+    (MOOD + "type Row[X] = tuple[X, str]\nT = Row[Mood]", ("tuple", 2, (False, False)), "ok"),
+    ("T = StrEnum", "InterfaceError", REJECTED),
+    (str_enum("    pass"), "InterfaceError", REJECTED),
+    (str_enum("    A = 'a'", head="class E(Enum):"), "InterfaceError", REJECTED),
+    (str_enum("    A = 1", head="class E(IntEnum):"), "InterfaceError", REJECTED),
+    (str_enum("    A = 'a'", head="class E(str, Enum):"), "InterfaceError", REJECTED),
+    (str_enum("    A = 'a'\n    @classmethod\n    def _missing_(cls, value): ..."), "InterfaceError", REJECTED),
+    (
+        str_enum("    @staticmethod\n    def _generate_next_value_(*args): return 'x'\n    A = auto()"),
+        "InterfaceError",
+        REJECTED,
+    ),
+    (
+        str_enum(
+            "    def __new__(cls, value):\n        member = str.__new__(cls, value)\n"
+            "        member._value_ = value\n        return member\n    A = 'a'"
+        ),
+        "InterfaceError",
+        REJECTED,
+    ),
+    (str_enum("    def __init__(self, value): ...\n    A = 'a'"), "InterfaceError", REJECTED),
+    ("class Mixin: ...\n" + str_enum("    A = 'a'", head="class E(Mixin, StrEnum):"), "InterfaceError", REJECTED),
+    (
+        "class Meta(enum.EnumType): ...\n" + str_enum("    A = 'a'", head="class E(StrEnum, metaclass=Meta):"),
+        "InterfaceError",
+        REJECTED,
+    ),
+    (MOOD + "T = Mood | str", "InterfaceError", REJECTED),
+    (MOOD + str_enum("    A = 'a'").replace("T = E", "T = Mood | E"), "InterfaceError", REJECTED),
+    (MOOD + "N = NewType('N', Mood)\nT = N", "InterfaceError", REJECTED),
+    (MOOD + "T = Range[Mood]", "InterfaceError", REJECTED),
+    (MOOD + "T = dict[str, Mood]", "InterfaceError", REJECTED),
+    # the runtime sees the members that were made, which the checker can't read from the source
+    (str_enum("    A = 'a' + 'b'"), SCALAR, "unresolved-row-type"),
+    (str_enum("    _ignore_ = ['x']\n    A = 'a'"), SCALAR, REJECTED),
+    (str_enum("    if True:\n        A = 'a'"), SCALAR, "unresolved-row-type"),
+    ("T = StrEnum('E', ['A'])", SCALAR, "unresolved-row-type"),
+]
+ROWS.extend(STR_ENUM_ROWS)
+
 # the `type_name` of a generic row, which both sides show the same way: `Optional[X]` and `Union[X, None]` as `X | None`,
 # `Annotated` as its type, a plain alias as its target, a type alias by its name and a type variable by its name
 TYPE_NAME_ROWS: Final[list[tuple[str, str]]] = [
     (CRATE + "T = Crate[int]", "Crate[int]"),
+    (CRATE + MOOD + "T = Crate[Mood | None]", "Crate[Mood | None]"),
     (CRATE + USER_ID + "T = Crate[UserId | None]", "Crate[UserId | None]"),
     (CRATE + "T = Crate[Optional[int]]", "Crate[int | None]"),
     (CRATE + "T = Crate[Union[int, None]]", "Crate[int | None]"),

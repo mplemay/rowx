@@ -5,6 +5,8 @@ from rowx_core import Compiled, ShapeSpec, TemplatePlan
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Sequence
 
+    from rowx_core._rowplan import ColumnFlag
+
 
 class FakeStream:
     rows_affected = None
@@ -45,7 +47,7 @@ class FakeNative:
         self,
         sql: str,
         params: list[object],
-        mask: Sequence[int] | None,  # ruff: ignore[unused-method-argument]
+        mask: Sequence[ColumnFlag] | None,  # ruff: ignore[unused-method-argument]
         scalar: bool,  # ruff: ignore[unused-method-argument, boolean-type-hint-positional-argument]
         limit_one: bool,  # ruff: ignore[unused-method-argument, boolean-type-hint-positional-argument]
         arity: int | None,  # ruff: ignore[unused-method-argument]
@@ -58,7 +60,7 @@ class FakeNative:
         self,
         sql: str,
         params: list[object],  # ruff: ignore[unused-method-argument]
-        mask: Sequence[int] | None,  # ruff: ignore[unused-method-argument]
+        mask: Sequence[ColumnFlag] | None,  # ruff: ignore[unused-method-argument]
         scalar: bool,  # ruff: ignore[unused-method-argument, boolean-type-hint-positional-argument]
         arity: int | None,  # ruff: ignore[unused-method-argument]
         batch_size: int,  # ruff: ignore[unused-method-argument]

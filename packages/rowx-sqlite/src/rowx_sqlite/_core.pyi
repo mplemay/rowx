@@ -2,6 +2,8 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Literal
 
+from rowx_core._rowplan import ColumnFlag
+
 from rowx_sqlite._options import ConnectOptions, TransactionMode
 
 type RowFormName = Literal["positional", "keyword", "dict", "validator"]
@@ -63,7 +65,7 @@ class RowShape:
         form: RowFormName,
         matching: MatchingName,
         type_name: str,
-        fields: Sequence[tuple[str, Sequence[str] | None, bool, int]],
+        fields: Sequence[tuple[str, Sequence[str] | None, bool, ColumnFlag]],
         /,
         *,
         validate: bool = True,
@@ -110,7 +112,7 @@ class Connection:
         self,
         sql: str,
         params: list[object],
-        mask: Sequence[int] | None,
+        mask: Sequence[ColumnFlag] | None,
         scalar: bool,
         limit_one: bool,
         arity: int | None,
@@ -120,7 +122,7 @@ class Connection:
         self,
         sql: str,
         params: list[object],
-        mask: Sequence[int] | None,
+        mask: Sequence[ColumnFlag] | None,
         scalar: bool,
         arity: int | None,
         batch_size: int,
@@ -175,7 +177,7 @@ class Pool:
         self,
         sql: str,
         params: list[object],
-        mask: Sequence[int] | None,
+        mask: Sequence[ColumnFlag] | None,
         scalar: bool,
         limit_one: bool,
         arity: int | None,
@@ -185,7 +187,7 @@ class Pool:
         self,
         sql: str,
         params: list[object],
-        mask: Sequence[int] | None,
+        mask: Sequence[ColumnFlag] | None,
         scalar: bool,
         arity: int | None,
         batch_size: int,
@@ -264,6 +266,8 @@ class ColumnInfo:
     def type_key(self) -> TypeKey | None: ...
     @property
     def element_key(self) -> None: ...
+    @property
+    def enum_labels(self) -> None: ...
     @property
     def nullable(self) -> bool: ...
     @property
