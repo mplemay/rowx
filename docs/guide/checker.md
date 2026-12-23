@@ -26,7 +26,7 @@ and the exit-code contract are the [checker reference](../reference/checker.md).
 |---|---|
 | 0 | No failing diagnostics, including when no queries were found or only warnings remain with warning failure disabled. |
 | 1 | An error, or a warning when warnings fail the check (the default). |
-| 2 | Usage or config error, an unreachable database, a describe failure that is not an SQL error, or an internal error. |
+| 2 | Bad invocation or config, an unreachable database, a describe failure that is not an SQL error, a drift or scratch failure, or an internal error. |
 
 Configuration lives in `pyproject.toml`:
 
