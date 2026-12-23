@@ -838,5 +838,15 @@ def test_a_str_enum_does_not_read_text() -> None:
     )
 
 
+@pytest.mark.parametrize("key", ["json", "jsonb"])
+def test_a_str_enum_does_not_read_json(key: str) -> None:
+    for depth in range(3):
+        elem = mood("a")
+        for _ in range(depth):
+            elem = Elem("list", nullable=False, item=elem)
+        [finding] = run(scalar(elem), col(key))
+        assert finding.rule == "type-mismatch"
+
+
 def test_str_still_reads_an_enum() -> None:
     assert run(scalar(Elem("str", nullable=False)), col("enum", enum_labels=LABELS)) == []

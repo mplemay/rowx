@@ -152,7 +152,8 @@ def _leaf_matches(column: ColumnDesc, elem: Elem, rules: CheckerBackend) -> bool
         return False
     if is_array_key(key, rules):
         return _array_matches(column, elem, rules)
-    if elem.enum is None and key in rules.json_keys:
+    # a JSON value has no labels to read as members, also inside a `list[Mood]`
+    if _str_enum(elem) is None and key in rules.json_keys:
         return True
     return elem.leaf in _py_results(rules, key) or (elem.enum is not None and key == ENUM_KEY)
 

@@ -1212,6 +1212,11 @@ NEWTYPE_ROWS: Final[list[Row]] = [
     ("P = typing.NewType('P', Money)\nT = tuple[P, P | None]", ("tuple", 2, (False, True)), "ok"),
     ("R = NewType('R', Range[int])\nT = R", ("scalar", 1, (False,)), "ok"),
     ("H = NewType('H', dict[str, str | None])\nT = H | None", ("scalar", 1, (True,)), "ok"),
+    (USER_ID + "T = list[UserId] | list[UserId] | None", ("scalar", 1, (True,)), "ok"),
+    (USER_ID + "T = list[UserId] | list[int]", "InterfaceError", "invalid-row-type"),
+    (USER_ID + "T = list[list[UserId]] | list[list[int]]", "InterfaceError", "invalid-row-type"),
+    (USER_ID + "T = Range[UserId] | Range[int]", "InterfaceError", "invalid-row-type"),
+    (USER_ID + "T = tuple[UserId] | tuple[int]", "InterfaceError", "invalid-row-type"),
     (newtype_chain(16), ("scalar", 1, (False,)), "ok"),
     (newtype_chain(17), "InterfaceError", "unresolved-row-type"),
     (
@@ -1255,6 +1260,7 @@ STR_ENUM_ROWS: Final[list[Row]] = [
     (MOOD + "T = tuple[Mood, list[Mood | None]]", ("tuple", 2, (False, False)), "ok"),
     (MOOD + "type A = Mood\nT = tuple[A, A | None]", ("tuple", 2, (False, True)), "ok"),
     (MOOD + "T = list[list[Mood]] | None", ("scalar", 1, (True,)), "ok"),
+    (MOOD + "T = list[Mood] | list[str]", "InterfaceError", "invalid-row-type"),
     (
         str_enum("    A = 'a'\n    C = D = 'c'", head="@enum.unique\nclass E(enum.StrEnum):").replace("C = D", "C"),
         SCALAR,
