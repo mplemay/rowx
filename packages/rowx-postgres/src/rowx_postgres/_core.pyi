@@ -1,4 +1,4 @@
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, Literal
 
@@ -244,7 +244,7 @@ class Pool:
 class Migrator:
     def __init__(
         self,
-        path: Path,
+        source: Path | Callable[[], list[tuple[str, str, bytes]]],
         table: str,
         create_schemas: list[str],
         locking: bool,
