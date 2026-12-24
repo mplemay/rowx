@@ -124,6 +124,30 @@ pub fn modifies(plan: &Value) -> bool {
     })
 }
 
+/// The relations the plan inserts into or updates. A view is one of them only when an `INSTEAD OF` trigger writes
+/// it, because the rewriter replaces any other view with its base table.
+#[must_use]
+pub fn written_relations(plan: &Value) -> Vec<(String, String)> {
+    fn collect(node: &Value, found: &mut Vec<(String, String)>) {
+        if str_key(node, "Node Type") == Some("ModifyTable")
+            // a delete returns the row it read, whatever the trigger does
+            && str_key(node, "Operation") != Some("Delete")
+            && let (Some(schema), Some(relation)) =
+                (str_key(node, "Schema"), str_key(node, "Relation Name"))
+        {
+            found.push((schema.to_owned(), relation.to_owned()));
+        }
+        for child in children(node) {
+            collect(child, found);
+        }
+    }
+    let mut found = Vec::new();
+    if let Some(node) = root(plan) {
+        collect(node, &mut found);
+    }
+    found
+}
+
 fn is_scan(node: &Value) -> bool {
     str_key(node, "Node Type").is_some_and(|kind| SCANS.contains(&kind))
 }

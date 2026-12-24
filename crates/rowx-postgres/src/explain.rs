@@ -4,15 +4,17 @@ use serde_json::Value;
 
 use crate::describe::NullReason;
 
+mod aliases;
 mod boundaries;
 mod computed;
 mod narrow;
 mod setop;
 
+pub use aliases::renamed_relations;
 pub use computed::{WHITELISTED_FUNCTIONS, needs_function_check, proven_computed};
 pub use narrow::{
     ARITHMETIC_OPERATORS, COMPARISON_OPERATORS, Catalog, Column, Proofs, modifies, prove,
-    scanned_relations,
+    scanned_relations, written_relations,
 };
 use setop::carries_set_operation;
 pub use setop::{NotNullLeaves, leaf_columns, proven_not_null};

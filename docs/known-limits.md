@@ -44,6 +44,18 @@ pinned by a test in `packages/rowx-postgres/src/rowx_postgres/__tests__/integrat
   alone does not say which column it is. A condition such as `x IS NOT NULL` proves `x` whatever its name.
 - No arithmetic is proven in a statement that reads a partition or an inheritance child directly.
 
+Some verdicts are withheld because a name or a constraint can't be trusted. Each is pinned by a test in
+`packages/rowx-postgres/src/rowx_postgres/__tests__/integration/describe/test_base_nullability.py`.
+
+- A set operation column from a table with a nullable column is not proven when the statement, a view over the table or
+  any SQL function in the database gives the table, or one of its parents, a column alias list (`FROM t a(x, y)`). The
+  plan prints the new names. A text with a `U&"..."` identifier counts as renaming every table.
+- A column of an inheritance parent is nullable when any descendant does not enforce its `NOT NULL`: a child of a
+  `NO INHERIT` constraint, or a foreign table. This holds for `FROM ONLY` and for `INSERT ... RETURNING` too.
+- A view column returned by a statement that inserts into or updates a view through an `INSTEAD OF` trigger is
+  nullable, as is every other view column that statement returns.
+- A column returned by a statement that writes a table with a `DO INSTEAD` rule is nullable.
+
 ## Checker limits
 
 - **Array nesting depth is not checked.** Postgres does not record dimensions in a column's declared type, so

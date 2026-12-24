@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rowx_core::row_shape::{Override, column_name};
@@ -251,23 +251,59 @@ pub fn catalog_queries() -> u64 {
     CATALOG_QUERIES.load(Ordering::Acquire)
 }
 
+// whether the column `$a` (a `pg_attribute` row) has a `NOT NULL` constraint that was never validated
+macro_rules! not_validated {
+    ($a:literal) => {
+        concat!(
+            "EXISTS (SELECT 1 FROM pg_catalog.pg_constraint k WHERE k.conrelid OPERATOR(pg_catalog.=) ",
+            $a,
+            ".attrelid AND k.contype OPERATOR(pg_catalog.=) 'n' AND NOT k.convalidated \
+             AND k.conkey OPERATOR(pg_catalog.=) ARRAY[",
+            $a,
+            ".attnum])"
+        )
+    };
+}
+
 // one round trip for every column with a table origin; foreign tables and views are never NotNull here, and a
-// view is resolved afterwards from its definition
-const BASE_NULLABILITY_SQL: &str = "\
-SELECT o.relid, o.attnum, n.nspname::pg_catalog.text, c.relname::pg_catalog.text, a.attname::pg_catalog.text, CASE \
+// view is resolved afterwards from its definition. A relation also returns the rows of its partitions and
+// inheritance children, which a `NO INHERIT` constraint or a foreign table does not hold to `NOT NULL`, so every
+// descendant is asked. The last column is whether a `DO INSTEAD` rule can replace what `RETURNING` reports.
+const BASE_NULLABILITY_SQL: &str = concat!(
+    "SELECT o.relid, o.attnum, n.nspname::pg_catalog.text, c.relname::pg_catalog.text, a.attname::pg_catalog.text, CASE \
     WHEN c.relkind OPERATOR(pg_catalog.=) 'v' THEN 'view' \
     WHEN c.relkind OPERATOR(pg_catalog.<>) ALL (ARRAY['r', 'p', 'm']::pg_catalog.\"char\"[]) THEN 'foreign_or_view' \
     WHEN NOT a.attnotnull THEN 'nullable' \
-    WHEN EXISTS (SELECT 1 FROM pg_catalog.pg_constraint k WHERE k.conrelid OPERATOR(pg_catalog.=) a.attrelid AND k.contype OPERATOR(pg_catalog.=) 'n' \
-        AND NOT k.convalidated AND k.conkey OPERATOR(pg_catalog.=) ARRAY[a.attnum]) THEN 'not_validated' \
-    ELSE 'not_null' END \
+    WHEN ",
+    not_validated!("a"),
+    " THEN 'not_validated' \
+    WHEN c.relhassubclass AND EXISTS (WITH RECURSIVE d(oid) AS ( \
+        SELECT i.inhrelid FROM pg_catalog.pg_inherits i WHERE i.inhparent OPERATOR(pg_catalog.=) a.attrelid \
+        UNION SELECT i.inhrelid FROM pg_catalog.pg_inherits i JOIN d ON i.inhparent OPERATOR(pg_catalog.=) d.oid) \
+        SELECT 1 FROM d JOIN pg_catalog.pg_class dc ON dc.oid OPERATOR(pg_catalog.=) d.oid \
+        JOIN pg_catalog.pg_attribute da ON da.attrelid OPERATOR(pg_catalog.=) d.oid \
+            AND da.attname OPERATOR(pg_catalog.=) a.attname AND NOT da.attisdropped \
+        WHERE dc.relkind OPERATOR(pg_catalog.=) 'f' OR NOT da.attnotnull OR ",
+    not_validated!("da"),
+    ") THEN 'nullable' \
+    ELSE 'not_null' END, \
+    EXISTS (SELECT 1 FROM pg_catalog.pg_rewrite w WHERE w.ev_class OPERATOR(pg_catalog.=) c.oid AND w.is_instead \
+        AND w.ev_type OPERATOR(pg_catalog.<>) '1') \
 FROM ROWS FROM (pg_catalog.unnest($1::pg_catalog.oid[]), pg_catalog.unnest($2::pg_catalog.int2[])) AS o(relid, attnum) \
 JOIN pg_catalog.pg_attribute a ON a.attrelid OPERATOR(pg_catalog.=) o.relid AND a.attnum OPERATOR(pg_catalog.=) o.attnum \
 JOIN pg_catalog.pg_class c ON c.oid OPERATOR(pg_catalog.=) a.attrelid \
-JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) c.relnamespace";
+JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) c.relnamespace"
+);
 
-// the verdict, the origin and whether the relation is a view
-type Base = HashMap<(u32, i16), (NullReason, Origin, bool)>;
+struct BaseColumn {
+    reason: NullReason,
+    origin: Origin,
+    is_view: bool,
+    // a `DO INSTEAD` rule writes the relation
+    rule_written: bool,
+}
+
+type Base = HashMap<(u32, i16), BaseColumn>;
 
 async fn base_nullability(client: &Client, origins: &[(u32, i16)]) -> Result<Base, Error> {
     if origins.is_empty() {
@@ -292,10 +328,13 @@ async fn base_nullability(client: &Client, origins: &[(u32, i16)]) -> Result<Bas
                 relation: row.try_get(3)?,
                 column: row.try_get(4)?,
             };
-            Ok((
-                (row.try_get(0)?, row.try_get(1)?),
-                (reason, origin, status == "view"),
-            ))
+            let column = BaseColumn {
+                reason,
+                origin,
+                is_view: status == "view",
+                rule_written: row.try_get(6)?,
+            };
+            Ok(((row.try_get(0)?, row.try_get(1)?), column))
         })
         .collect::<Result<_, tokio_postgres::Error>>()
         .map_err(Error::from)
@@ -317,40 +356,143 @@ async fn typsends(client: &Client, oids: &[u32]) -> Result<HashMap<u32, String>,
         .map_err(Error::from)
 }
 
-// the leaf columns that are NOT NULL on a real table (never a view, foreign table or NOT VALID constraint);
-// a failed lookup proves nothing, so it is an empty set
-const LEAF_NOT_NULL_SQL: &str = "\
-SELECT l.s, l.r, l.c FROM ROWS FROM (pg_catalog.unnest($1::pg_catalog.text[]), pg_catalog.unnest($2::pg_catalog.text[]), \
+// the leaf columns that are NOT NULL on a real table (never a view, foreign table or NOT VALID constraint), with
+// whether every column of the table is, and the table and its ancestors, whose column names it can be printed under
+const LEAF_NOT_NULL_SQL: &str = concat!(
+    "SELECT l.s, l.r, l.c, \
+    NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute x WHERE x.attrelid OPERATOR(pg_catalog.=) c.oid \
+        AND x.attnum OPERATOR(pg_catalog.>) 0 AND NOT x.attisdropped AND (NOT x.attnotnull OR ",
+    not_validated!("x"),
+    ")), \
+    ARRAY(WITH RECURSIVE u(oid) AS (SELECT c.oid UNION SELECT i.inhparent FROM pg_catalog.pg_inherits i \
+        JOIN u ON i.inhrelid OPERATOR(pg_catalog.=) u.oid) SELECT u.oid FROM u) \
+FROM ROWS FROM (pg_catalog.unnest($1::pg_catalog.text[]), pg_catalog.unnest($2::pg_catalog.text[]), \
     pg_catalog.unnest($3::pg_catalog.text[])) AS l(s, r, c) \
 JOIN pg_catalog.pg_namespace n ON n.nspname OPERATOR(pg_catalog.=) l.s \
 JOIN pg_catalog.pg_class c ON c.relnamespace OPERATOR(pg_catalog.=) n.oid AND c.relname OPERATOR(pg_catalog.=) l.r \
     AND c.relkind OPERATOR(pg_catalog.=) ANY (ARRAY['r', 'p']::pg_catalog.\"char\"[]) \
-JOIN pg_catalog.pg_attribute a ON a.attrelid OPERATOR(pg_catalog.=) c.oid AND a.attname OPERATOR(pg_catalog.=) l.c AND a.attnotnull AND NOT a.attisdropped \
-WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint k WHERE k.conrelid OPERATOR(pg_catalog.=) a.attrelid AND k.contype OPERATOR(pg_catalog.=) 'n' \
-    AND NOT k.convalidated AND k.conkey OPERATOR(pg_catalog.=) ARRAY[a.attnum])";
+JOIN pg_catalog.pg_attribute a ON a.attrelid OPERATOR(pg_catalog.=) c.oid AND a.attname OPERATOR(pg_catalog.=) l.c \
+    AND a.attnotnull AND NOT a.attisdropped \
+WHERE NOT ",
+    not_validated!("a")
+);
 
-async fn not_null_leaves(client: &Client, leaves: &[Origin]) -> explain::NotNullLeaves {
+// every text besides the statement that can put a column alias list on one of the relations into its plan: the
+// definition of each view that reads one, and the body of each SQL function, which the planner may inline and for
+// which the catalog records no dependency
+const RENAMING_TEXTS_SQL: &str = "\
+SELECT pg_catalog.pg_get_viewdef(v.oid) FROM pg_catalog.pg_class v \
+WHERE v.relkind OPERATOR(pg_catalog.=) 'v' AND EXISTS (SELECT 1 FROM pg_catalog.pg_rewrite w \
+    JOIN pg_catalog.pg_depend d ON d.classid OPERATOR(pg_catalog.=) 'pg_catalog.pg_rewrite'::pg_catalog.regclass \
+        AND d.objid OPERATOR(pg_catalog.=) w.oid \
+    WHERE w.ev_class OPERATOR(pg_catalog.=) v.oid \
+        AND d.refclassid OPERATOR(pg_catalog.=) 'pg_catalog.pg_class'::pg_catalog.regclass \
+        AND d.refobjid OPERATOR(pg_catalog.=) ANY($1::pg_catalog.oid[])) \
+UNION ALL \
+SELECT COALESCE(pg_catalog.pg_get_function_sqlbody(p.oid), p.prosrc) FROM pg_catalog.pg_proc p \
+JOIN pg_catalog.pg_language g ON g.oid OPERATOR(pg_catalog.=) p.prolang AND g.lanname OPERATOR(pg_catalog.=) 'sql' \
+JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) p.pronamespace \
+    AND n.nspname OPERATOR(pg_catalog.<>) ALL (ARRAY['pg_catalog', 'information_schema']::pg_catalog.name[])";
+
+const RELATION_NAMES_SQL: &str = "\
+SELECT oid, relname::pg_catalog.text FROM pg_catalog.pg_class WHERE oid OPERATOR(pg_catalog.=) ANY($1::pg_catalog.oid[])";
+
+// the oids among `relations` that the statement, a view or a SQL function may give a column alias list
+async fn renamed(client: &Client, sql: &str, relations: &[u32]) -> Option<HashSet<u32>> {
+    let mut names = explain::renamed_relations(sql)?;
+    for row in client.query(RENAMING_TEXTS_SQL, &[&relations]).await.ok()? {
+        let text: String = row.try_get(0).ok()?;
+        names.extend(explain::renamed_relations(&text)?);
+    }
+    let mut found = HashSet::new();
+    for row in client.query(RELATION_NAMES_SQL, &[&relations]).await.ok()? {
+        if names.contains(&row.try_get::<_, String>(1).ok()?) {
+            found.insert(row.try_get(0).ok()?);
+        }
+    }
+    Some(found)
+}
+
+// A plan prints a column by name, but `FROM t AS a(x, y)` renames by position, so a name stands for its own column
+// only while no text renames the table's columns. When one does, the name is proven only if every column it could
+// stand for is NOT NULL. A failed lookup proves nothing.
+async fn not_null_leaves(client: &Client, sql: &str, leaves: &[Origin]) -> explain::NotNullLeaves {
     if leaves.is_empty() {
         return explain::NotNullLeaves::new();
     }
+    read_not_null_leaves(client, sql, leaves)
+        .await
+        .unwrap_or_default()
+}
+
+async fn read_not_null_leaves(
+    client: &Client,
+    sql: &str,
+    leaves: &[Origin],
+) -> Option<explain::NotNullLeaves> {
     let schemas: Vec<&str> = leaves.iter().map(|o| o.schema.as_str()).collect();
     let relations: Vec<&str> = leaves.iter().map(|o| o.relation.as_str()).collect();
     let columns: Vec<&str> = leaves.iter().map(|o| o.column.as_str()).collect();
-    let Ok(rows) = client
+    let rows = client
         .query(LEAF_NOT_NULL_SQL, &[&schemas, &relations, &columns])
         .await
-    else {
-        return explain::NotNullLeaves::new();
+        .ok()?;
+    let mut found = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let origin = Origin {
+            schema: row.try_get(0).ok()?,
+            relation: row.try_get(1).ok()?,
+            column: row.try_get(2).ok()?,
+        };
+        let all_not_null: bool = row.try_get(3).ok()?;
+        let lineage: Vec<u32> = row.try_get(4).ok()?;
+        found.push((origin, all_not_null, lineage));
+    }
+    // only a table with a nullable column can be caught out by a rename, so the texts are rarely read
+    let mut suspects: Vec<u32> = found
+        .iter()
+        .filter(|(_, all_not_null, _)| !all_not_null)
+        .flat_map(|(_, _, lineage)| lineage.iter().copied())
+        .collect();
+    suspects.sort_unstable();
+    suspects.dedup();
+    let renamed = if suspects.is_empty() {
+        Some(HashSet::new())
+    } else {
+        renamed(client, sql, &suspects).await
     };
-    rows.iter()
-        .filter_map(|row| {
-            Some(Origin {
-                schema: row.try_get(0).ok()?,
-                relation: row.try_get(1).ok()?,
-                column: row.try_get(2).ok()?,
+    Some(
+        found
+            .into_iter()
+            .filter(|(_, all_not_null, lineage)| {
+                *all_not_null
+                    || renamed
+                        .as_ref()
+                        .is_some_and(|renamed| lineage.iter().all(|oid| !renamed.contains(oid)))
             })
-        })
-        .collect()
+            .map(|(origin, _, _)| origin)
+            .collect(),
+    )
+}
+
+const WRITTEN_VIEW_SQL: &str = "\
+SELECT 1 FROM ROWS FROM (pg_catalog.unnest($1::pg_catalog.text[]), pg_catalog.unnest($2::pg_catalog.text[])) AS l(s, r) \
+JOIN pg_catalog.pg_namespace n ON n.nspname OPERATOR(pg_catalog.=) l.s \
+JOIN pg_catalog.pg_class c ON c.relnamespace OPERATOR(pg_catalog.=) n.oid AND c.relname OPERATOR(pg_catalog.=) l.r \
+    AND c.relkind OPERATOR(pg_catalog.=) 'v' LIMIT 1";
+
+// whether the plan writes a view, whose `INSTEAD OF` trigger decides what `RETURNING` reports. A failed lookup is
+// treated as one.
+async fn writes_a_view(client: &Client, plan: &Value) -> bool {
+    let (schemas, names): (Vec<String>, Vec<String>) =
+        explain::written_relations(plan).into_iter().unzip();
+    if schemas.is_empty() {
+        return false;
+    }
+    client
+        .query(WRITTEN_VIEW_SQL, &[&schemas, &names])
+        .await
+        .map_or(true, |rows| !rows.is_empty())
 }
 
 // A function with a whitelisted name outside `pg_catalog` may shadow the built-in under the session's
@@ -477,6 +619,8 @@ struct PlanVerdicts {
     // whether a column's proof rests on a scan condition
     on_condition: Vec<bool>,
     modifies: bool,
+    // an `INSTEAD OF` trigger may build the returned row
+    writes_view: bool,
 }
 
 // The EXPLAIN is a simple query, because the extended protocol would demand values for `$n`. It names the
@@ -529,22 +673,24 @@ async fn explain_plan(client: &Client, text: &str) -> Option<Value> {
 
 async fn plan_promotions(
     client: &Client,
+    sql: &str,
     name: &str,
     params: usize,
     column_count: usize,
     origins: &[Option<Origin>],
 ) -> Option<PlanVerdicts> {
     let plan = explain_plan(client, &explain_execute_sql(name, params)).await?;
-    Some(analyse_plan(client, &plan, column_count, origins).await)
+    Some(analyse_plan(client, sql, &plan, column_count, origins).await)
 }
 
 async fn analyse_plan(
     client: &Client,
+    sql: &str,
     plan: &Value,
     column_count: usize,
     origins: &[Option<Origin>],
 ) -> PlanVerdicts {
-    let leaves = not_null_leaves(client, &explain::leaf_columns(plan)).await;
+    let leaves = not_null_leaves(client, sql, &explain::leaf_columns(plan)).await;
     let mut catalog = narrowing_catalog(client, plan).await;
     // the lookup only runs when a function name is what proves a column
     let needed = explain::needs_function_check(plan, column_count)
@@ -568,6 +714,7 @@ async fn analyse_plan(
         arithmetic: proofs.arithmetic,
         on_condition,
         modifies: explain::modifies(plan),
+        writes_view: writes_a_view(client, plan).await,
     }
 }
 
@@ -599,7 +746,8 @@ async fn explain_statement(
     origins: &[Option<Origin>],
 ) -> Option<PlanVerdicts> {
     let name = statement_name(client, sql, stmt.params()).await?;
-    plan_promotions(client, &name, stmt.params().len(), column_count, origins).await
+    let params = stmt.params().len();
+    plan_promotions(client, sql, &name, params, column_count, origins).await
 }
 
 // the type with every domain layer removed
@@ -649,6 +797,8 @@ struct Slot {
     reason: NullReason,
     // the NOT NULL verdict rests on a scan condition
     on_condition: bool,
+    // a `DO INSTEAD` rule writes the origin relation
+    rule_written: bool,
 }
 
 // whether a view column is NOT NULL, and whether that rests on a scan condition
@@ -656,6 +806,8 @@ struct Slot {
 struct ViewVerdict {
     not_null: bool,
     on_condition: bool,
+    // the column is read from a relation a `DO INSTEAD` rule writes, which a write through the view reaches
+    rule_written: bool,
 }
 
 // a view column is resolved at most 8 views deep
@@ -690,10 +842,11 @@ async fn refine(
     let mut column_origins = Vec::with_capacity(slots.len());
     for slot in slots.iter_mut() {
         let found = slot.table_oid.zip(slot.attnum).and_then(|o| base.get(&o));
-        if let Some((reason, _, is_view)) = found {
-            slot.nullable = *reason != NullReason::NotNullColumn;
-            slot.reason = reason.clone();
-            if *is_view
+        if let Some(column) = found {
+            slot.nullable = column.reason != NullReason::NotNullColumn;
+            slot.reason = column.reason.clone();
+            slot.rule_written = column.rule_written;
+            if column.is_view
                 && let Some((oid, attnum)) = slot.table_oid.zip(slot.attnum)
                 && let Some(verdict) = view_column_verdict(client, oid, attnum, ctx).await
                 && verdict.not_null
@@ -701,9 +854,10 @@ async fn refine(
                 slot.nullable = false;
                 slot.reason = NullReason::ViewColumn;
                 slot.on_condition = verdict.on_condition;
+                slot.rule_written = verdict.rule_written;
             }
         }
-        column_origins.push(found.map(|(_, origin, _)| origin.clone()));
+        column_origins.push(found.map(|column| column.origin.clone()));
     }
 
     if slots.is_empty() {
@@ -719,20 +873,31 @@ async fn refine(
             if slot.reason == NullReason::Computed {
                 slot.reason = NullReason::ExplainFailed;
             }
-            // without a plan the statement may write, so a view's scan condition is not trusted
-            if slot.on_condition {
-                distrust_view_condition(slot);
+            // without a plan the statement may write, so nothing a write could change is trusted
+            if slot.on_condition || slot.reason == NullReason::ViewColumn {
+                distrust_view(slot);
+            }
+            if slot.rule_written {
+                distrust_rule_written(slot);
             }
         }
         Ok(false)
     }
 }
 
-// a written row can differ from the row the view's condition saw
-fn distrust_view_condition(slot: &mut Slot) {
+// a written row can differ from the row the view's definition describes
+fn distrust_view(slot: &mut Slot) {
     slot.nullable = true;
     slot.reason = NullReason::ForeignOrView;
     slot.on_condition = false;
+}
+
+fn distrust_rule_written(slot: &mut Slot) {
+    if !slot.nullable {
+        slot.nullable = true;
+        slot.reason = NullReason::NullableColumn;
+        slot.on_condition = false;
+    }
 }
 
 fn is_builtin_number(ty: &Type) -> bool {
@@ -749,8 +914,11 @@ fn is_builtin_number(ty: &Type) -> bool {
 
 fn apply_verdicts(slot: &mut Slot, ty: &Type, verdicts: &PlanVerdicts, position: usize) {
     let flag = |flags: &[bool]| flags.get(position).copied().unwrap_or(false);
-    if verdicts.modifies && slot.on_condition {
-        distrust_view_condition(slot);
+    // a scan condition saw the row before the write, and a trigger on a view can return any row
+    if (verdicts.modifies && slot.on_condition)
+        || (verdicts.writes_view && slot.reason == NullReason::ViewColumn)
+    {
+        distrust_view(slot);
     }
     if slot.reason == NullReason::Computed {
         let computed =
@@ -772,6 +940,9 @@ fn apply_verdicts(slot: &mut Slot, ty: &Type, verdicts: &PlanVerdicts, position:
         slot.nullable = false;
         slot.reason = NullReason::ScanFilterNotNull;
         slot.on_condition = true;
+    }
+    if verdicts.modifies && slot.rule_written {
+        distrust_rule_written(slot);
     }
     if let Some(Some(reason)) = verdicts.promotions.get(position) {
         slot.nullable = true;
@@ -945,6 +1116,7 @@ async fn analyse_definition(
                     NullReason::Computed
                 },
                 on_condition: false,
+                rule_written: false,
             }
         })
         .collect();
@@ -957,6 +1129,7 @@ async fn analyse_definition(
             .map(|s| ViewVerdict {
                 not_null: !s.nullable,
                 on_condition: s.on_condition,
+                rule_written: s.rule_written,
             })
             .collect()
     })
@@ -1045,6 +1218,7 @@ pub async fn describe(client: &Client, sql: &str) -> Result<Describe, Error> {
             nullable: c.nullable,
             reason: c.reason.clone(),
             on_condition: false,
+            rule_written: false,
         })
         .collect();
     refine(client, sql, &stmt, &mut slots, &mut ViewCtx::default()).await?;
@@ -1280,7 +1454,8 @@ mod tests {
             analyse_definition(&client, definition, &mut ctx).await,
             Some(vec![ViewVerdict {
                 not_null: true,
-                on_condition: false
+                on_condition: false,
+                rule_written: false
             }])
         );
     }

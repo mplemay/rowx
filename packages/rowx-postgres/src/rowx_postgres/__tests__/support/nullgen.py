@@ -44,7 +44,8 @@ TABLES: Final[dict[str, tuple[tuple[str, ColType], ...]]] = {
     "v_posts": (("id", "int"), ("user_id", "int"), ("title", "text")),
     "v_orders": (("id", "int"), ("user_id", "int"), ("amount", "num"), ("note", "text")),
 }
-# nullable numbers, a view whose condition filters one of them, and a partition that alone forbids NULL
+# nullable numbers, a view whose condition filters one of them, a partition that alone forbids NULL, a view that swaps
+# two column names, a parent whose `NO INHERIT` constraint its child lacks, and a view an `INSTEAD OF` trigger writes
 FUZZ_TABLES: Final[tuple[str, ...]] = (
     "CREATE TABLE IF NOT EXISTS nums (id integer PRIMARY KEY, n integer, m numeric, s text)",
     (
@@ -58,6 +59,18 @@ FUZZ_TABLES: Final[tuple[str, ...]] = (
     "ALTER TABLE parted_1 ALTER e SET NOT NULL",
     "TRUNCATE parted",
     "INSERT INTO parted VALUES (1, 'x'), (2, NULL)",
+    "CREATE OR REPLACE VIEW v_swapped AS SELECT id, n FROM nums a(n, id)",
+    "CREATE TABLE IF NOT EXISTS heirs (k integer, e text, CONSTRAINT heirs_k NOT NULL k NO INHERIT)",
+    "CREATE TABLE IF NOT EXISTS heirs_child () INHERITS (heirs)",
+    "TRUNCATE heirs",
+    "INSERT INTO heirs VALUES (1, 'x')",
+    "INSERT INTO heirs_child VALUES (NULL, 'y')",
+    "CREATE OR REPLACE VIEW v_fired AS SELECT id, n, m, s FROM nums",
+    (
+        "CREATE OR REPLACE FUNCTION blank_id() RETURNS trigger LANGUAGE plpgsql "
+        "AS $$ BEGIN NEW.id := NULL; RETURN NEW; END $$"
+    ),
+    "CREATE OR REPLACE TRIGGER blank_id INSTEAD OF UPDATE ON v_fired FOR EACH ROW EXECUTE FUNCTION blank_id()",
 )
 NARROW_SOURCES: Final[dict[str, tuple[tuple[str, ColType], ...]]] = {
     "nums": (("id", "int"), ("n", "int"), ("m", "num"), ("s", "text")),
@@ -65,6 +78,8 @@ NARROW_SOURCES: Final[dict[str, tuple[tuple[str, ColType], ...]]] = {
     "users": (("id", "int"), ("name", "text"), ("email", "text")),
     "orders": (("id", "int"), ("user_id", "int"), ("amount", "num"), ("note", "text")),
     "parted": (("k", "int"), ("e", "text")),
+    "v_swapped": (("id", "int"), ("n", "int")),
+    "heirs": (("k", "int"), ("e", "text")),
 }
 # their first two columns are both integers, so swapping the names keeps every statement valid
 SWAPPABLE: Final[tuple[str, ...]] = ("nums", "v_nums", "orders")
@@ -441,12 +456,13 @@ def _gen_narrow(rng: random.Random) -> str:
     items += [_gen_term(rng, numbers) for _ in range(rng.randint(0, 3))]
     select = ", ".join(f"{item} AS c{i}" for i, item in enumerate(items))
     core = f"SELECT {select} FROM {source}{where}"  # ruff: ignore[hardcoded-sql-expression]
-    # a column alias list that swaps the first two names, so a printed name is not the column's own. It stays out of the
-    # set operation below, whose proof still reads the catalog by name
+    unfiltered = f"SELECT {select} FROM {source}"  # ruff: ignore[hardcoded-sql-expression]
+    # a column alias list that swaps the first two names, so a printed name is not the column's own
     if base in SWAPPABLE and rng.random() < 0.2:
         first, second = (name for name, _ in NARROW_SOURCES[base][:2])
-        return core.replace(f"FROM {base} a", f"FROM {base} a({second}, {first})", 1)
-    return _wrap_narrow(rng, core, f"SELECT {select} FROM {source}", len(items))  # ruff: ignore[hardcoded-sql-expression]
+        core = core.replace(f"FROM {base} a", f"FROM {base} a({second}, {first})", 1)
+        return rng.choice([core, f"{core} UNION ALL {unfiltered}"])
+    return _wrap_narrow(rng, core, unfiltered, len(items))
 
 
 def _wrap_narrow(rng: random.Random, core: str, unfiltered: str, width: int) -> str:
@@ -480,7 +496,7 @@ def _gen_over_set_op(rng: random.Random) -> str:
 
 
 def _gen_narrow_dml(rng: random.Random) -> str:
-    table = rng.choice(["nums", "v_nums"])
+    table = rng.choice(["nums", "v_nums", "v_fired"])
     where = rng.choice(["n IS NOT NULL", "n > 0", "n = 1", "s IS NOT NULL", "true"])
     value = rng.choice(["NULL", "n", "n + 1"])
     returned = ", ".join(rng.sample(["n", "n + 1", "id + 1", "s", "m * 2"], k=rng.randint(1, 3)))
