@@ -90,6 +90,8 @@ pub struct ColumnInfo {
     pub type_key: TypeKey,
     // the table key of an array column's element, `None` for any other column or an unsupported element
     pub element_key: Option<&'static str>,
+    // the labels of an enum column, or of the elements of an enum array
+    pub enum_labels: Option<Vec<String>>,
     pub table_oid: Option<u32>,
     pub attnum: Option<i16>,
     pub nullable: bool,
@@ -228,6 +230,15 @@ fn element_key(ty: &Type, sends: &HashMap<u32, String>, owners: &Owners) -> Opti
     match ty.kind() {
         Kind::Array(inner) => resolve(inner, sends, owners).ok(),
         Kind::Domain(base) => element_key(base, sends, owners),
+        _ => None,
+    }
+}
+
+// the labels of the enum a column holds, looking through domains and arrays
+fn enum_labels(ty: &Type) -> Option<Vec<String>> {
+    match ty.kind() {
+        Kind::Enum(labels) => Some(labels.clone()),
+        Kind::Array(inner) | Kind::Domain(inner) => enum_labels(inner),
         _ => None,
     }
 }
@@ -1172,6 +1183,7 @@ pub async fn describe(client: &Client, sql: &str) -> Result<Describe, Error> {
                 type_name: col.type_().name().to_owned(),
                 type_key: resolve(col.type_(), &sends, &owners),
                 element_key: element_key(col.type_(), &sends, &owners),
+                enum_labels: enum_labels(col.type_()),
                 table_oid,
                 attnum: table_oid.and_then(|_| col.column_id()),
                 // the catalog and plan passes below refine this
@@ -1214,9 +1226,22 @@ mod tests {
 
     use super::{
         EXPLAIN_SENT, Unsupported, ViewCtx, ViewVerdict, analyse_definition, base_param_types,
-        definition_statement, describe, explain_execute_sql, extension_candidates, impostor,
-        output_position, resolve, unresolved_leaf,
+        definition_statement, describe, enum_labels, explain_execute_sql, extension_candidates,
+        impostor, output_position, resolve, unresolved_leaf,
     };
+
+    #[test]
+    fn enum_labels_are_read_through_domains_and_arrays() {
+        let named = |name: &str, kind| Type::new(name.into(), 90_000, kind, "public".into());
+        let labels = vec!["sad".to_owned(), "ok".to_owned()];
+        let mood = named("mood", Kind::Enum(labels.clone()));
+        let domain = named("feeling", Kind::Domain(mood.clone()));
+        let array = named("_feeling", Kind::Array(domain.clone()));
+        for ty in [mood, domain, array] {
+            assert_eq!(enum_labels(&ty), Some(labels.clone()));
+        }
+        assert_eq!(enum_labels(&Type::TEXT), None);
+    }
 
     const MARKER: &str = "rowx_user_sql_marker_5d2c";
 

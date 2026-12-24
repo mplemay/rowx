@@ -1,5 +1,6 @@
 import ast
 import builtins
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from io import BytesIO
 from pathlib import Path
@@ -8,6 +9,7 @@ from tokenize import detect_encoding
 from typing import TYPE_CHECKING, Final, Literal
 
 from rowx._backend import backend_for
+from rowx.check.config import canonical_root
 from rowx.check.model import Diagnostic, QueryCall, Rule, Span
 from rowx.check.walk import literal_prefix
 
@@ -20,6 +22,8 @@ if TYPE_CHECKING:
 
 MAX_HOPS: Final[int] = 16
 INIT_FILE: Final[str] = "__init__.py"
+# what a resolution root may hold for a module that is never read
+UNREAD_SUFFIXES: Final[tuple[str, ...]] = (".pyi", ".pyc", ".so", ".*.so", ".pyd", ".*.pyd")
 TYPING_MODULES: Final[frozenset[str]] = frozenset({"typing", "typing_extensions"})
 BUILTIN_NAMES: Final[frozenset[str]] = frozenset(dir(builtins))
 LEAVES: Final[dict[str, str]] = {
@@ -113,6 +117,20 @@ SCOPE_TYPES: Final[
     ast.GeneratorExp,
 )
 
+ENUM_DECORATORS: Final[frozenset[str]] = frozenset({"enum.unique", "enum.verify", "typing.final"})
+ENUM_METHOD_DECORATORS: Final[frozenset[str]] = frozenset({
+    "builtins.property",
+    "builtins.classmethod",
+    "builtins.staticmethod",
+})
+# what a `StrEnum` may not define: each changes which strings are members or what a member's value is
+ENUM_OVERRIDES: Final[frozenset[str]] = frozenset({
+    "_missing_",
+    "_generate_next_value_",
+    "__new__",
+    "__init__",
+})
+
 type RowKind = Literal["none", "scalar", "tuple", "named"]
 type BindingKind = Literal["import", "from", "alias", "class", "call", "invalid", "other"]
 type RowForm = Literal["positional", "keyword", "dict", "validator"]
@@ -137,12 +155,23 @@ DEF_TYPES: Final[tuple[type[ast.FunctionDef], type[ast.AsyncFunctionDef], type[a
 MIN_ANNOTATED: Final[int] = 2
 
 
-# `leaf` is a supported leaf, "list" (with `item`), "any" (`Any` and `object`) or "none" (a tuple element `None`)
+# a `StrEnum` as read statically: its name and the values of its members
+@dataclass(slots=True, frozen=True)
+class StrEnumLeaf:
+    name: str
+    values: tuple[str, ...]
+
+
+# `leaf` is a supported leaf, "StrEnum" (with `enum`), "list" (with `item`), "any" (`Any` and `object`) or "none" (a tuple element `None`)
 @dataclass(slots=True, frozen=True)
 class Elem:
     leaf: str
     nullable: bool
     item: Elem | None = None
+    # which `NewType` or `StrEnum` this is, so that `UserId | int` and `list[UserId] | list[int]` stay two members, as
+    # they are at runtime; `_untagged` drops it once the row type is read
+    tag: str = ""
+    enum: StrEnumLeaf | None = None
 
 
 @dataclass(slots=True, kw_only=True, frozen=True)
@@ -153,7 +182,7 @@ class AliasSite:
     generic: str | None = None
 
     def notes(self) -> tuple[str, ...]:
-        where = f"alias defined at {self.path}:{self.span.line}:{self.span.col}"
+        where = f"alias defined at {self.path.as_posix()}:{self.span.line}:{self.span.col}"
         return (where,) if self.generic is None else (where, self.generic)
 
 
@@ -183,6 +212,8 @@ class RowType:
     fields: tuple[NamedField, ...] = ()
     # the first alias followed while resolving, for the "alias defined at" note
     alias: AliasSite | None = None
+    # a tuple row written as `tuple[...]` at the call, so its arguments are the elements, position for position
+    direct: bool = False
 
 
 @dataclass(slots=True, kw_only=True, frozen=True)
@@ -190,6 +221,7 @@ class Resolution:
     row_type: RowType | None = None
     diagnostic: Diagnostic | None = None
     help: str | None = None
+    warnings: tuple[Diagnostic, ...] = ()
 
 
 @dataclass(slots=True, frozen=True)
@@ -204,6 +236,8 @@ class _Binding:
     node: ast.stmt | ast.expr | None = None
     site: Span | None = None
     tc: bool = field(default=False, compare=False)
+    # where an `import` or `from` statement is, which is not part of the binding's identity
+    at: Span | None = field(default=None, compare=False)
 
 
 @dataclass(slots=True)
@@ -216,6 +250,11 @@ class _Module:
     bindings: dict[str, list[_Binding]] = field(default_factory=dict)
     stars: list[tuple[int, str | None]] = field(default_factory=list)
     all_names: frozenset[str] | None = None
+    # `from __future__ import annotations`, which keeps every annotation as its source text
+    postponed: bool = False
+    # set for a module of a resolution root: the root, and the dotted name it was found by
+    root: Path | None = None
+    parts: tuple[str, ...] = ()
 
     def span(self, node: ast.stmt | ast.expr) -> Span:
         end_line = node.end_lineno or node.lineno
@@ -281,12 +320,23 @@ class _TypeVar:
         return f"{self.module.path}:{self.var}"
 
 
-type _Value = _External | _ModuleRef | _Alias | _Class | _TypeVar
+# `X = NewType("X", base)`: `name` is its `__name__`, and `base` is read in `module`
+@dataclass(slots=True, frozen=True, eq=False)
+class _NewType:
+    module: _Module
+    name: str
+    base: ast.expr
+    chain: tuple[tuple[Path, str], ...]
+
+
+type _Value = _External | _ModuleRef | _Alias | _Class | _TypeVar | _NewType
 
 
 @dataclass(slots=True, frozen=True)
 class _Tuple:
     elems: tuple[Elem, ...]
+    # the slice of the `tuple[...]` that was evaluated, to tell the row type as written from one an alias expands to
+    slice_: ast.expr = field(compare=False)
 
 
 # a type parameter of a generic alias or class; `default` is its PEP 696 default, read in `module`, and `key` is what an
@@ -372,6 +422,10 @@ class _Source:
     default: bool = False
     total: bool = True
     pydantic: _PydField | None = None
+    # a pydantic field only: a `default` keyword, in the value or in `Annotated`
+    keyword_default: bool = False
+    # a pydantic dataclass field with `init=False`, which the row leaves out
+    excluded: bool = False
     # the class that declares the field, whose type parameters its annotation names
     owner: _Class | None = None
 
@@ -415,6 +469,8 @@ class _Info:
     init: bool = True
     decorated: bool = False
     attrs: dict[str, _Attr] = field(default_factory=dict)
+    # a pydantic dataclass only: the fields whose class attribute pydantic replaces with the merged `default`
+    plain_defaults: set[str] = field(default_factory=set)
     # a pydantic form only: the merged config, and why a before or wrap validator makes every name unknown
     config: _Config = field(default_factory=_Config)
     rewrites: str | None = None
@@ -442,6 +498,19 @@ def _invalid(message: str, *, help_: str | None = None) -> RejectError:
 
 def _unresolved(message: str, *, help_: str | None = None) -> RejectError:
     return RejectError("unresolved-row-type", message, help_=help_)
+
+
+# a source in a resolution root that can't be used; it also says which import led to it
+class _RootError(RejectError):
+    def __init__(self, message: str, *, help_: str | None = None, notes: tuple[str, ...] = ()) -> None:
+        super().__init__("unresolved-row-type", message, help_=help_, notes=notes)
+
+    def imported_by(self, module: _Module, at: Span | None) -> _RootError:
+        # only the import nearest the failure is named
+        if at is None or self.notes:
+            return self
+        note = f"imported by the statement defined at {module.path.as_posix()}:{at.line}:{at.col}"
+        return _RootError(self.message, help_=self.help, notes=(note,))
 
 
 def _external_reject(
@@ -493,19 +562,20 @@ def _literal_names(value: ast.expr) -> frozenset[str] | None:
 
 
 def _collect_import(module: _Module, stmt: ast.Import | ast.ImportFrom, *, tc: bool) -> None:
+    at = module.span(stmt)
     if isinstance(stmt, ast.Import):
         for alias in stmt.names:
             if alias.asname is not None:
-                module.bind(alias.asname, _Binding("import", module=alias.name, tc=tc))
+                module.bind(alias.asname, _Binding("import", module=alias.name, tc=tc, at=at))
             else:
                 root = alias.name.split(".")[0]
-                module.bind(root, _Binding("import", module=root, tc=tc))
+                module.bind(root, _Binding("import", module=root, tc=tc, at=at))
         return
     for alias in stmt.names:
         if alias.name == "*":
             module.stars.append((stmt.level, stmt.module))
         else:
-            binding = _Binding("from", module=stmt.module or "", level=stmt.level, name=alias.name, tc=tc)
+            binding = _Binding("from", module=stmt.module or "", level=stmt.level, name=alias.name, tc=tc, at=at)
             module.bind(alias.asname or alias.name, binding)
 
 
@@ -624,6 +694,12 @@ def _parse(path: Path, *, directory: Path | None) -> _Module | None:
     except OSError, SyntaxError, UnicodeDecodeError, LookupError, ValueError:
         return None
     module = _Module(path=path, tree=tree, directory=directory, lines=text.encode().splitlines(keepends=True))
+    module.postponed = any(
+        isinstance(stmt, ast.ImportFrom)
+        and stmt.module == "__future__"
+        and any(alias.name == "annotations" for alias in stmt.names)
+        for stmt in tree.body
+    )
     _collect(module, tree.body, tc=False)
     return module
 
@@ -693,11 +769,52 @@ def roots_for(config: Config, path: Path) -> tuple[Path, ...]:
     return tuple(dict.fromkeys(roots))
 
 
+def _sources(directory: Path, name: str) -> tuple[Path, ...]:
+    # a broken symlink is still a candidate, so that it is reported and not skipped
+    candidates = (directory / f"{name}.py", directory / name / INIT_FILE)
+    return tuple(path for path in candidates if path.is_file() or path.is_symlink())
+
+
+def _unread(directory: Path, name: str) -> Path | None:
+    if (package := directory / name).is_dir():
+        return package
+    return next((path for suffix in UNREAD_SUFFIXES for path in sorted(directory.glob(name + suffix))), None)
+
+
+def _unsupported_source(dotted: str, path: Path) -> _RootError:
+    msg = f"`{dotted}` has no `.py` source that can be read at {path.as_posix()}"
+    help_ = "namespace packages, stubs, bytecode and extension modules aren't read from a resolution root"
+    return _RootError(msg, help_=help_)
+
+
+def _missing_source(dotted: str, root: Path) -> _RootError:
+    return _RootError(f"`{dotted}` has no source file under the resolution root {root.as_posix()}")
+
+
+@dataclass(slots=True, frozen=True)
+class _Shadow:
+    name: str
+    selected: Path
+    hidden: tuple[Path, ...]
+
+
+# `rowx check` has already refused an unusable root; a snapshot may lack one, and then its imports don't resolve
+def _usable_roots(roots: tuple[Path, ...]) -> Iterable[Path]:
+    for root in roots:
+        with suppress(OSError, ValueError):
+            yield canonical_root(root)
+
+
 # user code is parsed, never imported or executed, and `sys.path` is never read
 class ModuleGraph:
-    def __init__(self, boundary: Path | None = None) -> None:
+    def __init__(self, boundary: Path | None = None, resolution_roots: tuple[Path, ...] = ()) -> None:
         self._modules: dict[Path, _Module | None] = {}
         self._boundary = boundary
+        # canonical directories; a boundary keeps a run inside its snapshot, resolution roots included
+        self._extra = tuple(
+            root for root in _usable_roots(resolution_roots) if boundary is None or root.is_relative_to(boundary)
+        )
+        self._extra_modules: dict[tuple[Path, tuple[str, ...]], _Module] = {}
 
     def load(self, path: Path) -> _Module | None:
         resolved = path.resolve()
@@ -724,11 +841,99 @@ class ModuleGraph:
             return self._namespace(target.resolve())
         return None
 
+    # the project's roots come first and behave as they always have; a resolution root is only asked for a top-level
+    # name that no project root has, and the first one with that name supplies everything under it
     def find_absolute(self, dotted: str, roots: tuple[Path, ...]) -> _Module | None:
         parts = dotted.split(".")
         if parts[0] in KNOWN_ROOTS:
             return None
-        return next((found for root in roots if (found := self.find_in(root, parts)) is not None), None)
+        found = next((found for root in roots if (found := self.find_in(root, parts)) is not None), None)
+        if found is not None or not self._extra or self._project_source(parts[0], roots) is not None:
+            return found
+        if (owner := next((root for root in self._extra if _sources(root, parts[0])), None)) is None:
+            for root in self._extra:
+                if (path := _unread(root, parts[0])) is not None:
+                    raise _unsupported_source(parts[0], path)
+            return None
+        if (module := self._find_extra(owner, tuple(parts))) is None:
+            raise _missing_source(dotted, owner)
+        return module
+
+    # `from .x import y` in a module of a resolution root stays inside its top-level package and its root
+    def find_relative(self, module: _Module, root: Path, level: int, dotted: str | None) -> _Module:
+        package = module.parts if module.directory is not None else module.parts[:-1]
+        if level > len(package):
+            msg = f"a relative import goes beyond the top-level package `{module.parts[0]}`"
+            raise _RootError(msg)
+        parts = (*package[: len(package) - level + 1], *filter(None, (dotted or "").split(".")))
+        if (found := self._find_extra(root, parts)) is None:
+            raise _missing_source(".".join(parts), root)
+        return found
+
+    def find_child(self, package: _Module, name: str) -> _Module | None:
+        if package.root is not None:
+            return self._find_extra(package.root, (*package.parts, name))
+        return None if package.directory is None else self.find_in(package.directory, [name])
+
+    # None when there is nothing at all for the last part; anything that is there but can't be used is an error
+    def _find_extra(self, root: Path, parts: tuple[str, ...]) -> _Module | None:
+        if (cached := self._extra_modules.get((root, parts))) is not None:
+            return cached
+        dotted = ".".join(parts)
+        directory = root
+        if len(parts) > 1:
+            # Python runs every parent package first, so each one must be as usable as the module itself
+            if (package := self._find_extra(root, parts[:-1])) is None:
+                raise _missing_source(".".join(parts[:-1]), root)
+            if package.directory is None:
+                raise _missing_source(dotted, root)
+            directory = package.directory
+        candidates = _sources(directory, parts[-1])
+        if len(candidates) > 1:
+            listed = " and ".join(path.as_posix() for path in candidates)
+            msg = f"`{dotted}` is ambiguous: {listed} both exist"
+            raise _RootError(msg)
+        if not candidates:
+            if (unread := _unread(directory, parts[-1])) is not None:
+                raise _unsupported_source(dotted, unread)
+            return None
+        (source,) = candidates
+        canonical = source.resolve()
+        if not canonical.is_relative_to(root):
+            msg = f"`{dotted}` is a symlink that leaves the resolution root: {source.as_posix()}"
+            raise _RootError(msg)
+        package_directory = directory / parts[-1] if source.name == INIT_FILE else None
+        if (module := _parse(canonical, directory=package_directory)) is None:
+            msg = f"`{dotted}` can't be read or parsed: {source.as_posix()}"
+            raise _RootError(msg)
+        module.root, module.parts = root, parts
+        self._extra_modules[root, parts] = module
+        return module
+
+    def _project_source(self, name: str, roots: tuple[Path, ...]) -> Path | None:
+        for root in roots:
+            directory = root / name
+            if self._boundary is not None and not directory.resolve().is_relative_to(self._boundary):
+                continue
+            if found := _sources(root, name):
+                return found[0]
+            if directory.is_dir():
+                return directory
+        return None
+
+    def shadow(self, name: str, roots: tuple[Path, ...]) -> _Shadow | None:
+        if not self._extra or name in KNOWN_ROOTS:
+            return None
+        found = [path for root in self._extra for path in _sources(root, name)]
+        if (project := self._project_source(name, roots)) is not None:
+            found.insert(0, project)
+        unique: dict[Path, Path] = {}
+        for path in found:
+            unique.setdefault(path.resolve(), path)
+        if len(unique) < 2:  # ruff: ignore[magic-value-comparison]
+            return None
+        selected, *hidden = unique.values()
+        return _Shadow(name, selected, tuple(hidden))
 
 
 def _union(left: _Node, right: _Node) -> _Node:
@@ -769,7 +974,11 @@ def _to_elem(node: _Node, *, allow_none: bool) -> Elem:
     if member.leaf in NETWORK_MEMBERS:
         msg = f"`{member.leaf}` is only valid as the pair `{_pair_of(member.leaf)}`"
         raise _invalid(msg)
-    return Elem(member.leaf, nullable=node.none, item=member.item)
+    return replace(member, nullable=node.none)
+
+
+def _untagged(elem: Elem) -> Elem:
+    return replace(elem, tag="", item=None if elem.item is None else _untagged(elem.item))
 
 
 def _class_key(klass: _Class) -> ClassKey:
@@ -846,6 +1055,7 @@ class _Resolver:
         self._free: set[tuple[Path, str]] = set()
         self._paths: dict[tuple[ClassKey, ClassKey], tuple[_Rebind, ...]] = {}
         self._mros: dict[ClassKey, list[_Class]] = {}
+        self.shadows: dict[str, _Shadow] = {}
 
     def _selected(self) -> CheckerBackend | None:
         if self._backend is not None:
@@ -868,7 +1078,14 @@ class _Resolver:
         if level == 0:
             if dotted is not None and dotted.partition(".")[0] in self._known_roots():
                 return None
-            return None if dotted is None else self._graph.find_absolute(dotted, self._roots)
+            if dotted is None:
+                return None
+            name = dotted.partition(".")[0]
+            if (shadow := self._graph.shadow(name, self._roots)) is not None:
+                self.shadows[name] = shadow
+            return self._graph.find_absolute(dotted, self._roots)
+        if module.root is not None:
+            return self._graph.find_relative(module, module.root, level, dotted)
         parts = [] if dotted is None else dotted.split(".")
         base = module.directory or module.path.parent
         for _ in range(level - 1):
@@ -961,7 +1178,7 @@ class _Resolver:
     ) -> _Value:
         match binding.kind:
             case "import":
-                return self._module_value(binding.module, module)
+                return self._module_value(binding, module)
             case "from":
                 return self._from_value(module, binding, chain)
             case "alias":
@@ -977,15 +1194,71 @@ class _Resolver:
             case "class" if isinstance(binding.node, ast.ClassDef):
                 return _Class(module, binding.node, binding.node.name)
             case "call":
-                if (typevar := self._typevar(module, name, binding)) is not None:
-                    self._free.add((module.path, name))
-                    return typevar
-                return self._functional(module, name, binding)
+                return self._call_value(module, name, binding, chain)
             case "other":
                 msg = f"`{name}` is not bound by an import or a type alias"
                 raise _unresolved(msg)
         msg = f"`{name}` is not a type expression"
         raise _invalid(msg)
+
+    # what a name bound to a call is: a type variable, a `NewType` or a functional class
+    def _call_value(self, module: _Module, name: str, binding: _Binding, chain: tuple[tuple[Path, str], ...]) -> _Value:
+        if (typevar := self._typevar(module, name, binding)) is not None:
+            self._free.add((module.path, name))
+            return typevar
+        if (newtype := self._newtype(module, name, binding, chain)) is not None:
+            return newtype
+        return self._functional(module, name, binding)
+
+    # `NewType` from `typing` or `typing_extensions`; None for any other call
+    def _newtype(
+        self, module: _Module, var: str, binding: _Binding, chain: tuple[tuple[Path, str], ...]
+    ) -> _NewType | None:
+        call = binding.node
+        if not isinstance(call, ast.Call) or self._external_name(call.func, module) != "typing.NewType":
+            return None
+        match call.args, call.keywords:
+            case [ast.Constant(value=str() as name), base], [] if not isinstance(base, ast.Starred):
+                return _NewType(module, name, base, chain)
+        msg = f"`{var} = NewType(...)` needs a literal name and a base type, both positional"
+        raise _unresolved(msg)
+
+    def _eval_newtype(self, newtype: _NewType) -> _Node:
+        # the base is evaluated when the module runs, so as in an alias a quoted or `TYPE_CHECKING` name fails
+        in_alias, self._in_alias = self._in_alias, True
+        try:
+            node = self._scoped(newtype.base, newtype.module, newtype.chain, {})
+        except RejectError as reject:
+            message = f"{reject.message} (the base of `NewType` `{newtype.name}`)"
+            raise RejectError(reject.rule, message, help_=reject.help, notes=reject.notes) from None
+        finally:
+            self._in_alias = in_alias
+        match node.members, node.none:
+            case (Elem() as member,), False if member.leaf not in {"any", "list", "StrEnum", *NETWORK_MEMBERS}:
+                tag = f"{newtype.module.path}:{newtype.chain[-1][1]}"
+                return _Node((replace(member, tag=tag),), none=False)
+            case (_NamedRef() as member,), _:
+                base = f"the class `{member.klass.name}`"
+            case _:
+                base = f"`{ast.unparse(newtype.base)}`"
+        msg = f"`NewType` `{newtype.name}` is over {base}, which is not a supported leaf"
+        raise _invalid(msg)
+
+    # the dotted name of the class a `NewType` is over, through any chain of them; None when `expr` isn't a `NewType`
+    def newtype_base(self, expr: ast.expr, module: _Module) -> str | None:
+        value = self._resolve_ref(expr, module, ())
+        if not isinstance(value, _NewType):
+            return None
+        for _ in range(MAX_HOPS):
+            base = value.base.value if isinstance(value.base, ast.Subscript) else value.base
+            match self._constructor(self._resolve_ref(base, value.module, value.chain)):
+                case _NewType() as inner:
+                    value = inner
+                case _External(qualname):
+                    return self._normalize(qualname).removeprefix("builtins.")
+                case _:
+                    break
+        return None
 
     # `X = NamedTuple("X", ...)` and `X = TypedDict("X", ...)` are classes; any other call isn't a type expression
     def _functional(self, module: _Module, name: str, binding: _Binding) -> _Value:
@@ -997,6 +1270,9 @@ class _Resolver:
             func = self._resolve_ref(call.func, module, ())
         except RejectError:
             func = None
+        if isinstance(func, _External) and func.qualname == "enum.StrEnum":
+            msg = f"`{name} = StrEnum(...)` isn't read; declare `{name}` as a class"
+            raise _unresolved(msg)
         if not isinstance(func, _External) or self._normalize(func.qualname) not in FUNCTIONAL:
             msg = f"`{name}` is not a type expression"
             raise _invalid(msg)
@@ -1006,25 +1282,39 @@ class _Resolver:
         msg = f"`{func.qualname}(...)` needs a literal class name"
         raise _unresolved(msg)
 
-    def _module_value(self, dotted: str, module: _Module) -> _Value:
-        found = self._find(module, 0, dotted)
-        return _ModuleRef(found) if found is not None else _External(dotted)
+    def _module_value(self, binding: _Binding, module: _Module) -> _Value:
+        try:
+            found = self._find(module, 0, binding.module)
+        except _RootError as error:
+            raise error.imported_by(module, binding.at) from None
+        return _ModuleRef(found) if found is not None else _External(binding.module)
 
     def _from_value(self, module: _Module, binding: _Binding, chain: tuple[tuple[Path, str], ...]) -> _Value:
-        target = self._find(module, binding.level, binding.module)
+        try:
+            target = self._find(module, binding.level, binding.module)
+        except _RootError as error:
+            raise error.imported_by(module, binding.at) from None
         if target is None:
             if binding.level:
                 msg = f"the relative import of `{binding.name}` doesn't resolve to a project module"
                 raise _unresolved(msg)
             return _External(f"{binding.module}.{binding.name}")
-        if binding.name in target.bindings or binding.name in self._exports(target, frozenset()):
+        # `from . import x` in a package's own `__init__.py` binds the submodule, which is not a cycle. Only modules of
+        # resolution roots take this path, so that project diagnostics are unchanged
+        itself = module.root is not None and target is module and module.bindings.get(binding.name) == [binding]
+        if not itself and (binding.name in target.bindings or binding.name in self._exports(target, frozenset())):
             return self._lookup(target, binding.name, chain, allow_builtin=False)
-        return self._submodule(target, binding.name)
+        try:
+            return self._submodule(target, binding.name)
+        except _RootError as error:
+            raise error.imported_by(module, binding.at) from None
 
     def _submodule(self, module: _Module, name: str) -> _ModuleRef:
-        if module.directory is not None and (found := self._graph.find_in(module.directory, [name])) is not None:
+        if module.directory is not None and (found := self._graph.find_child(module, name)) is not None:
             return _ModuleRef(found)
-        msg = f"`{name}` isn't defined in a project module"
+        msg = (
+            f"`{name}` isn't defined in {'a project module' if module.root is None else f'`{module.path.as_posix()}`'}"
+        )
         raise _unresolved(msg)
 
     def _resolve_ref(self, expr: ast.expr, module: _Module, chain: tuple[tuple[Path, str], ...]) -> _Value:
@@ -1077,24 +1367,27 @@ class _Resolver:
             msg = f"the annotation {text!r} can't be parsed"
             raise _invalid(msg) from None
 
+    def _eval_external(self, qualname: str) -> _Node:
+        normalized = self._normalize(qualname)
+        if (leaf := LEAVES.get(normalized)) is not None:
+            return _Node((Elem(leaf, nullable=False),), none=False)
+        if normalized in NEUTRAL:
+            return _Node((Elem("any", nullable=False),), none=False)
+        if (selected := self._selected()) is not None and (leaf := selected.value_leaves.get(normalized)) is not None:
+            return _Node((Elem(leaf, nullable=False),), none=False)
+        raise _external_reject(qualname, in_field=self._in_field, known_roots=self._known_roots())
+
     def _eval_value(self, value: _Value) -> _Node:
         match value:
             case _Alias():
                 # a bare generic alias takes its defaults, or is rejected
                 return self._expand_alias(value, _Site((), value.module, {}, value.chain))
             case _External(qualname):
-                normalized = self._normalize(qualname)
-                if (leaf := LEAVES.get(normalized)) is not None:
-                    return _Node((Elem(leaf, nullable=False),), none=False)
-                if normalized in NEUTRAL:
-                    return _Node((Elem("any", nullable=False),), none=False)
-                if (selected := self._selected()) is not None and (
-                    leaf := selected.value_leaves.get(normalized)
-                ) is not None:
-                    return _Node((Elem(leaf, nullable=False),), none=False)
-                raise _external_reject(qualname, in_field=self._in_field, known_roots=self._known_roots())
+                return self._eval_external(qualname)
             case _Class():
-                return _Node((_NamedRef(value),), none=False)
+                return self._eval_class(value)
+            case _NewType():
+                return self._eval_newtype(value)
             case _TypeVar():
                 if value.kind == "TypeVar" and value.key in self._env:
                     return self._eval_arg(self._env[value.key])
@@ -1132,7 +1425,7 @@ class _Resolver:
             self.alias = AliasSite(path=alias.module.path, span=alias.site)
         if alias.params and self.alias.generic is None:
             arguments = ", ".join(f"{p.name} = {self._text(env[p.key])}" for p in alias.params)
-            where = f"{alias.module.path}:{alias.site.line}:{alias.site.col}"
+            where = f"{alias.module.path.as_posix()}:{alias.site.line}:{alias.site.col}"
             generic = f"generic alias `{alias.name}` defined at {where}, with {arguments}"
             self.alias = replace(self.alias, generic=generic)
         in_alias, self._in_alias = self._in_alias, True
@@ -1229,7 +1522,7 @@ class _Resolver:
                 return self._parts(arg.expr, arg.module, arg.env, depth + 1)
             case _TypeVar():
                 return [value.name]
-            case _Class():
+            case _Class() | _NewType():
                 return [value.name]
             case _Alias(type_stmt=False) if not self._alias_params(value):
                 return self._parts(value.expr, value.module, {}, depth + 1)
@@ -1325,16 +1618,18 @@ class _Resolver:
                 return self._eval_hstore(elts, module, chain)
             case "builtins.tuple" if elts:
                 elems = tuple(_to_elem(self._eval(element, module, chain), allow_none=True) for element in elts)
-                return _Node((_Tuple(elems),), none=False)
+                return _Node((_Tuple(elems, slice_),), none=False)
         return None
 
     def _eval_hstore(self, elts: list[ast.expr], module: _Module, chain: tuple[tuple[Path, str], ...]) -> _Node:
         key = _to_elem(self._eval(elts[0], module, chain), allow_none=False)
         value = _to_elem(self._eval(elts[1], module, chain), allow_none=False)
-        if key != Elem("str", nullable=False) or value != Elem("str", nullable=True):
+        if _untagged(key) != Elem("str", nullable=False) or _untagged(value) != Elem("str", nullable=True):
             msg = "a dict row type must be `dict[str, str | None]`, the hstore leaf"
             raise _invalid(msg)
-        return _Node((Elem(HSTORE_LEAF, nullable=False),), none=False)
+        # which side a `NewType` is on is part of the type
+        tag = f"{key.tag}, {value.tag}" if key.tag or value.tag else ""
+        return _Node((Elem(HSTORE_LEAF, nullable=False, tag=tag),), none=False)
 
     def _eval_range(self, subtype: ast.expr, module: _Module, chain: tuple[tuple[Path, str], ...]) -> _Node | None:
         # no vocabulary is a miss: the subscript is an ordinary external type
@@ -1346,7 +1641,129 @@ class _Resolver:
             listed = ", ".join(f"`{leaf}`" for leaf in leaves)
             msg = f"`Range[{inner.leaf}]` isn't a range subtype; use one of {listed}"
             raise _invalid(msg)
-        return _Node((Elem(leaves[inner.leaf], nullable=False),), none=False)
+        return _Node((Elem(leaves[inner.leaf], nullable=False, tag=inner.tag),), none=False)
+
+    # ---- StrEnum ----
+
+    # a class is a `StrEnum` leaf, another `Enum` (rejected), or else a named row type
+    def _eval_class(self, klass: _Class) -> _Node:
+        if not (bases := self._enum_bases(klass, set())):
+            return _Node((_NamedRef(klass),), none=False)
+        if "enum.StrEnum" not in bases:
+            msg = f"`{klass.name}` is an `Enum` that isn't a `StrEnum`; only `enum.StrEnum` subclasses are supported"
+            raise _invalid(msg)
+        if not (values := tuple(dict.fromkeys(self._enum_values(klass, set())))):
+            msg = f"`{klass.name}` is a `StrEnum` that has no members"
+            raise _invalid(msg)
+        tag = f"{klass.module.path}:{klass.node.lineno}:{klass.node.col_offset}"
+        leaf = StrEnumLeaf(klass.name, values)
+        return _Node((Elem("StrEnum", nullable=False, tag=tag, enum=leaf),), none=False)
+
+    def _base_value(self, base: ast.expr, klass: _Class) -> _Value | None:
+        target = base.value if isinstance(base, ast.Subscript) else base
+        if not isinstance(target, ast.Name | ast.Attribute):
+            return None
+        try:
+            return self._ref(target, klass.module)
+        except RejectError:
+            # an unreadable base is reported by whichever path reads the class next
+            return None
+
+    # the `enum` classes among the bases of `klass`, followed through project classes
+    def _enum_bases(self, klass: _Class, seen: set[ClassKey]) -> set[str]:
+        found: set[str] = set()
+        if not isinstance(klass.node, ast.ClassDef) or _class_key(klass) in seen:
+            return found
+        seen.add(_class_key(klass))
+        for base in klass.node.bases:
+            match self._base_value(base, klass):
+                case _External(qualname) if qualname.startswith("enum."):
+                    found.add(qualname)
+                case _Class() as parent:
+                    found |= self._enum_bases(parent, seen)
+        return found
+
+    # the values of the members, or a rejection of whatever in the class can't be read
+    def _enum_values(self, klass: _Class, seen: set[ClassKey]) -> list[str]:
+        node = klass.node
+        if not isinstance(node, ast.ClassDef) or _class_key(klass) in seen:
+            msg = f"the `StrEnum` `{klass.name}` can't be read statically"
+            raise _unresolved(msg)
+        seen.add(_class_key(klass))
+        if node.keywords:
+            msg = f"`{klass.name}` takes class keywords, so its members can't be known"
+            raise _invalid(msg)
+        for decorator in node.decorator_list:
+            func = decorator.func if isinstance(decorator, ast.Call) else decorator
+            if self._external_name(func, klass.module) not in ENUM_DECORATORS:
+                msg = f"the decorator `{ast.unparse(func)}` on `{klass.name}` is unknown, so its members can't be known"
+                raise _invalid(msg)
+        values: list[str] = []
+        for base in node.bases:
+            match self._base_value(base, klass):
+                case _External("enum.StrEnum"):
+                    pass
+                case _Class() as parent if "enum.StrEnum" in self._enum_bases(parent, set()):
+                    values.extend(self._enum_values(parent, seen))
+                case _:
+                    msg = f"`{klass.name}` has the base `{ast.unparse(base)}`, which is not a `StrEnum`"
+                    raise _invalid(msg)
+        for stmt in _plain_statements(node.body):
+            values.extend(self._enum_statement(stmt, klass))
+        return values
+
+    # the values one statement of a `StrEnum` body adds
+    def _enum_statement(self, stmt: ast.stmt, klass: _Class) -> list[str]:
+        match stmt:
+            case ast.Pass() | ast.Expr(value=ast.Constant()) | ast.AnnAssign(value=None, target=ast.Name()):
+                return []
+            case ast.FunctionDef() | ast.AsyncFunctionDef():
+                self._enum_method(stmt, klass)
+                return []
+            case ast.Assign(targets=targets, value=value) if all(isinstance(target, ast.Name) for target in targets):
+                return self._enum_member([t.id for t in targets if isinstance(t, ast.Name)], value, klass)
+            case ast.AnnAssign(target=ast.Name(id=name), value=ast.expr() as value):
+                return self._enum_member([name], value, klass)
+        msg = f"the body of the `StrEnum` `{klass.name}` has a statement that can't be read statically"
+        raise _unresolved(msg)
+
+    def _enum_method(self, stmt: ast.FunctionDef | ast.AsyncFunctionDef, klass: _Class) -> None:
+        if stmt.name in ENUM_OVERRIDES:
+            msg = f"`{klass.name}` overrides `{stmt.name}`, so its members can't be known"
+            raise _invalid(msg)
+        for decorator in stmt.decorator_list:
+            # `@name.setter` of a property
+            if isinstance(decorator, ast.Attribute) and decorator.attr in {"setter", "deleter"}:
+                continue
+            if self._external_name(decorator, klass.module) not in ENUM_METHOD_DECORATORS:
+                msg = f"the decorator on `{klass.name}.{stmt.name}` may make it a member, so it can't be read"
+                raise _unresolved(msg)
+
+    def _enum_member(self, names: list[str], value: ast.expr, klass: _Class) -> list[str]:
+        dunder = [name for name in names if name.startswith("__") and name.endswith("__")]
+        if (override := next((name for name in dunder if name in ENUM_OVERRIDES), None)) is not None:
+            msg = f"`{klass.name}` overrides `{override}`, so its members can't be known"
+            raise _invalid(msg)
+        # a dunder or private name is never a member
+        members = [name for name in names if not name.startswith("__")]
+        if not members:
+            return []
+        if (
+            reserved := next((name for name in members if name.startswith("_") and name.endswith("_")), None)
+        ) is not None:
+            msg = f"`{klass.name}` sets `{reserved}`, so its members can't be known"
+            raise _invalid(msg)
+        match value:
+            case ast.Constant(value=str() as text):
+                return [text]
+            case ast.Call(func=func):
+                match self._external_name(func, klass.module), value.args, value.keywords:
+                    case "enum.auto", [], []:
+                        return [members[0].lower()]
+                    case "enum.nonmember", _, _:
+                        return []
+        msg = f"the value of `{klass.name}.{members[0]}` isn't a string literal or `auto()`"
+        raise _unresolved(msg)
 
     # ---- named row types ----
 
@@ -1526,7 +1943,8 @@ class _Resolver:
                 self._typeddict_fields(info, node, klass, infos)
         if form in PYDANTIC_FORMS:
             self._pydantic_info(info, node, klass, decor, infos)
-        info.attrs = self._final_attrs(node, klass, raw, decorated=decorated, pydantic=form == "pydantic_dataclass")
+        info.attrs = self._final_attrs(node, klass, raw, decorated=decorated)
+        info.attrs.update({key: _Attr(klass.module, None) for key in info.plain_defaults})
         return info
 
     # ---- generics ----
@@ -1723,28 +2141,20 @@ class _Resolver:
         return attrs
 
     # a decorated dataclass deletes the attribute of a `field(...)` without a `default`, and replaces the others
-    # with their default
+    # with their default; pydantic's `Field(...)` is left here as the class attribute
     def _final_attrs(
-        self, node: ast.ClassDef, klass: _Class, raw: dict[str, _Attr], *, decorated: bool, pydantic: bool
+        self, node: ast.ClassDef, klass: _Class, raw: dict[str, _Attr], *, decorated: bool
     ) -> dict[str, _Attr]:
         if not decorated:
             return raw
         attrs = dict(raw)
-        calls = {"dataclasses.field", *FIELD_CALLS} if pydantic else {"dataclasses.field"}
         for stmt in _plain_statements(node.body):
             if not (isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name)):
                 continue
             key = _mangle(node.name, stmt.target.id)
             value = stmt.value
-            if isinstance(value, ast.Call) and (name := self._external_name(value.func, klass.module)) in calls:
-                if name in FIELD_CALLS:
-                    # pydantic keeps a `Field(...)` without a default as the class attribute, so a redeclaring subclass
-                    # merges it, and turns one with a default into that plain default
-                    kwargs: dict[str, ast.expr] = {}
-                    self._field_keywords(kwargs, value, klass)
-                    if "default" in kwargs:
-                        attrs[key] = _Attr(klass.module, None)
-                elif any(keyword.arg == "default" for keyword in value.keywords):
+            if isinstance(value, ast.Call) and self._external_name(value.func, klass.module) == "dataclasses.field":
+                if any(keyword.arg == "default" for keyword in value.keywords):
                     attrs[key] = _Attr(klass.module, None)
                 else:
                     attrs.pop(key, None)
@@ -1812,6 +2222,9 @@ class _Resolver:
     def _special(self, annotation: ast.expr, module: _Module, *, pydantic: bool = False) -> str | None:
         specials = {"typing.ClassVar": "ClassVar", "dataclasses.InitVar": "InitVar", "dataclasses.KW_ONLY": "KW_ONLY"}
         expr = annotation
+        # the dataclass module matches the annotation's text, which for a postponed quoted annotation starts with a quote
+        if not pydantic and module.postponed and isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+            return None
         for _ in range(MAX_HOPS + 1):
             if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
                 try:
@@ -1873,14 +2286,14 @@ class _Resolver:
                     raise _invalid(msg)
                 case _:
                     info.fields[key] = (
-                        self._pydantic_dataclass_field(stmt, key, klass, inherited)
+                        self._pydantic_dataclass_field(info, stmt, key, klass, inherited)
                         if pydantic
                         else self._dataclass_field(stmt, key, klass, inherited)
                     )
 
     # a pydantic dataclass field reads its `Field(...)` like a model's, and takes a base's default the same way
     def _pydantic_dataclass_field(
-        self, stmt: ast.AnnAssign, key: str, klass: _Class, inherited: list[dict[str, _Attr]]
+        self, info: _Info, stmt: ast.AnnAssign, key: str, klass: _Class, inherited: list[dict[str, _Attr]]
     ) -> _Source | None:
         value: tuple[ast.expr, _Module] | None = (stmt.value, klass.module) if stmt.value is not None else None
         inherited_default = False
@@ -1890,9 +2303,29 @@ class _Resolver:
             else:
                 value = (hit.value, hit.module)
         source = self._pydantic_source(stmt, key, klass, value, dataclass=True)
-        if source is not None and inherited_default:
+        # pydantic sets a missing or `Field(...)` class attribute to the merged `default`, which a redeclaring subclass
+        # then takes in place of the `Field(...)` and its alias
+        if source.keyword_default and (
+            value is None or (self._is_field_call(*value) and not self._is_stdlib_init_false(*value))
+        ):
+            info.plain_defaults.add(key)
+        if source.excluded:
+            return None
+        if inherited_default:
             source.default = True
         return source
+
+    # pydantic skips a `dataclasses.field(init=False)` without a default before it touches the class attribute; one
+    # with a default is already that plain attribute
+    def _is_stdlib_init_false(self, expr: ast.expr, module: _Module) -> bool:
+        return (
+            isinstance(expr, ast.Call)
+            and self._external_name(expr.func, module) == "dataclasses.field"
+            and any(
+                keyword.arg == "init" and isinstance(keyword.value, ast.Constant) and keyword.value.value is False
+                for keyword in expr.keywords
+            )
+        )
 
     # a field with no value in the body takes its default from the first class attribute of that name in the MRO
     def _dataclass_field(
@@ -1988,7 +2421,7 @@ class _Resolver:
             return _PydField(reason=f"field `{key}` has an alias that isn't a literal string")
         return _PydField()
 
-    # `value` is the field's value and the module it is read in; None for an annotation alone. The result is None for a pydantic dataclass field with `init=False`.
+    # `value` is the field's value and the module it is read in; None for an annotation alone.
     def _pydantic_source(
         self,
         stmt: ast.AnnAssign,
@@ -1997,7 +2430,7 @@ class _Resolver:
         value: tuple[ast.expr, _Module] | None,
         *,
         dataclass: bool,
-    ) -> _Source | None:
+    ) -> _Source:
         kwargs: dict[str, ast.expr] = {}
         for call in self._field_metadata(stmt.annotation, owner.module):
             self._field_keywords(kwargs, call, owner)
@@ -2014,15 +2447,17 @@ class _Resolver:
             else:
                 plain = True
         # only a pydantic dataclass ignores a field with `init=False`; a model still takes it as an ordinary field
+        excluded = False
         if dataclass and (init := kwargs.get("init")) is not None:
             if not (isinstance(init, ast.Constant) and isinstance(init.value, bool)):
                 msg = f"the `init` of a `Field(...)` in `{owner.name}` isn't a literal"
                 raise _unresolved(msg)
-            if not init.value:
-                return None
+            excluded = not init.value
         # `Field()` and `Field(...)` stay required
         has_default = plain or "default" in kwargs or "default_factory" in kwargs
         source = self._source(stmt, key, owner, default=has_default)
+        source.keyword_default = "default" in kwargs
+        source.excluded = excluded
         source.pydantic = self._alias(kwargs, key, owner)
         return source
 
@@ -2056,7 +2491,7 @@ class _Resolver:
             value = (stmt.value, member.module) if stmt.value is not None else None
             source = self._pydantic_source(stmt, key, member, value, dataclass=False)
             # a non-model base's class attribute is the default of a field with no value of its own
-            if source is not None and value is None and any(key in attrs for attrs in plain):
+            if value is None and any(key in attrs for attrs in plain):
                 source.default = True
             info.fields[key] = source
 
@@ -2339,7 +2774,9 @@ class _Resolver:
         shown = ", ".join(self._text(env[p.key]) for p in params)
         with_ = ", ".join(f"{p.name} = {self._text(env[p.key])}" for p in params)
         span = klass.module.span(klass.node)
-        generic = f"`{klass.name}` is generic, defined at {klass.module.path}:{span.line}:{span.col}, with {with_}"
+        generic = (
+            f"`{klass.name}` is generic, defined at {klass.module.path.as_posix()}:{span.line}:{span.col}, with {with_}"
+        )
         return _Owner(klass, f"{klass.name}[{shown}]", typeddict, env, generic)
 
     # the type parameters in scope for a field: the root class's, bound through each base on the way to the class that
@@ -2360,9 +2797,10 @@ class _Resolver:
         self._in_field = True
         try:
             expr, override = self._strip_field(source.annotation, source.module)
-            elem = _to_elem(self._scoped(expr, source.module, (), self._field_env(owner, source)), allow_none=True)
+            node = self._scoped(expr, source.module, (), self._field_env(owner, source))
+            elem = _untagged(_to_elem(node, allow_none=True))
         except RejectError as reject:
-            notes = [f"field defined at {source.module.path}:{span.line}:{span.col}"]
+            notes = [f"field defined at {source.module.path.as_posix()}:{span.line}:{span.col}"]
             if owner.generic is not None:
                 notes.append(owner.generic)
             message = f'{reject.message} (field "{source.key}" of `{owner.type_name}`)'
@@ -2431,14 +2869,26 @@ class _Resolver:
                 raise _invalid(msg, help_="use .optional()")
             return self._named_row(member.klass, member.site)
         if isinstance(member, _Tuple):
-            return self._tuple_row(node, member)
-        return RowType(kind="scalar", elements=(_to_elem(node, allow_none=False),), alias=self.alias)
+            return self._tuple_row(node, member, call.row_type)
+        return RowType(kind="scalar", elements=(_untagged(_to_elem(node, allow_none=False)),), alias=self.alias)
 
-    def _tuple_row(self, node: _Node, member: _Tuple) -> RowType:
+    def _tuple_row(self, node: _Node, member: _Tuple, written: ast.expr) -> RowType:
         if node.none:
             msg = "a tuple can't be combined with `None`"
             raise _invalid(msg)
-        return RowType(kind="tuple", elements=member.elems, alias=self.alias)
+        direct = isinstance(written, ast.Subscript) and written.slice is member.slice_
+        return RowType(kind="tuple", elements=tuple(map(_untagged, member.elems)), alias=self.alias, direct=direct)
+
+
+# the class under the `NewType` that `expr` names at module level, for a parameter annotated with it; anything that
+# can't be read is unknown, which is never reported
+def newtype_base(graph: ModuleGraph, path: Path, roots: tuple[Path, ...], expr: ast.expr) -> str | None:
+    if (module := graph.load(path)) is None:
+        return None
+    try:
+        return _Resolver(graph, roots).newtype_base(expr, module)
+    except RejectError:
+        return None
 
 
 def resolve_row_type(
@@ -2450,7 +2900,7 @@ def resolve_row_type(
 ) -> Resolution:
     resolver = _Resolver(graph, roots, backend, dsn)
     try:
-        return Resolution(row_type=resolver.resolve(call))
+        row_type = resolver.resolve(call)
     except RejectError as reject:
         notes = ()
         if (alias := resolver.alias) is not None:
@@ -2462,4 +2912,21 @@ def resolve_row_type(
             span=call.row_type_span or call.span,
             notes=(*notes, *reject.notes),
         )
-        return Resolution(diagnostic=diagnostic, help=reject.help)
+        return Resolution(diagnostic=diagnostic, help=reject.help, warnings=_shadow_warnings(resolver, call))
+    return Resolution(row_type=row_type, warnings=_shadow_warnings(resolver, call))
+
+
+def _shadow_warnings(resolver: _Resolver, call: QueryCall) -> tuple[Diagnostic, ...]:
+    return tuple(
+        Diagnostic(
+            rule="source-shadow",
+            message=f"`{shadow.name}` is in more than one source root, and the first one wins",
+            path=call.path,
+            span=call.row_type_span or call.span,
+            notes=(
+                f"selected source defined at {shadow.selected.as_posix()}",
+                *(f"shadowed source defined at {path.as_posix()}" for path in shadow.hidden),
+            ),
+        )
+        for _, shadow in sorted(resolver.shadows.items())
+    )

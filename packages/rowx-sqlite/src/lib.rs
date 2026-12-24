@@ -6,7 +6,8 @@ pub mod errors;
 pub mod exec;
 pub mod migrate;
 pub mod named;
-pub mod pool;
+pub mod plain;
+mod pool;
 pub mod stream;
 pub mod types;
 

@@ -9,6 +9,7 @@ use rowx_core::error::CoreError;
 use rowx_postgres::cancel::Hook;
 use rowx_postgres::error::Error;
 use rowx_postgres::pool::{PgManager, Pool as PgPool, PoolOptions};
+use rowx_py_core::row::ColumnFlag;
 use rowx_py_core::{errors as shared, runtime};
 
 use crate::conn::{Connection, options_from_py};
@@ -221,7 +222,7 @@ impl Pool {
         py: Python<'py>,
         sql: String,
         params: &Bound<'py, PyList>,
-        mask: Option<Vec<u8>>,
+        mask: Option<Vec<ColumnFlag>>,
         scalar: bool,
         limit_one: bool,
         arity: Option<usize>,
@@ -296,6 +297,33 @@ impl Pool {
         Ok(future)
     }
 
+    #[pyo3(name = "_execute_script")]
+    fn execute_script<'py>(&self, py: Python<'py>, sql: String) -> PyResult<Bound<'py, PyAny>> {
+        self.check_process(py)?;
+        let pool = self.inner.clone();
+        let hook = Hook::default();
+        let watched = hook.clone();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&cancelled);
+        let future = future_into_py(py, async move {
+            let pooled = pool.acquire().await.map_err(|e| PgError(e.into()))?;
+            if flag.load(std::sync::atomic::Ordering::Acquire) {
+                return Err(PgError(Error::Core(CoreError::Closed)).into());
+            }
+            let cancel = pooled.conn().map_err(PgError::from)?.cancel.clone();
+            let access = Access {
+                lease: Some(pooled.lease()),
+                pool: Some(pool),
+            };
+            let result = exec::run_execute_script(cancel, access, hook, sql).await;
+            drop(pooled);
+            result
+        })?;
+        watch(&future, watched)?;
+        watch_flag(&future, cancelled)?;
+        Ok(future)
+    }
+
     // the argument list is fixed by Executor._stream in packages/rowx-core/src/rowx_core/_executor.py
     #[allow(clippy::too_many_arguments)]
     #[pyo3(name = "_stream")]
@@ -304,7 +332,7 @@ impl Pool {
         py: Python<'_>,
         sql: String,
         params: &Bound<'_, PyList>,
-        mask: Option<Vec<u8>>,
+        mask: Option<Vec<ColumnFlag>>,
         scalar: bool,
         arity: Option<usize>,
         batch_size: usize,

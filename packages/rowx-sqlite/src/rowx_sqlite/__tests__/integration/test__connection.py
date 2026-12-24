@@ -1,7 +1,8 @@
 import asyncio
 from dataclasses import dataclass
+from enum import StrEnum
 from string.templatelib import Interpolation, Template
-from typing import TYPE_CHECKING, NamedTuple, TypedDict
+from typing import TYPE_CHECKING, NamedTuple, NewType, TypedDict
 
 import pytest
 from rowx_core.errors import (
@@ -16,7 +17,7 @@ from rowx_core.errors import (
 from rowx_sqlite import Connection, ConnectOptions, connect
 from rowx_sqlite._compiler import MAX_PARAMETERS
 
-from rowx import query, query_unchecked
+from rowx import QueryResult, query, query_unchecked
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -35,6 +36,15 @@ class UserRow(NamedTuple):
 
 class UserDict(TypedDict):
     id: int
+    name: str
+
+
+UserId = NewType("UserId", int)
+
+
+@dataclass
+class Keyed:
+    id: UserId
     name: str
 
 
@@ -562,3 +572,166 @@ async def test_several_statements_are_refused_at_run_time_before_any_runs(conn: 
     with pytest.raises(InterfaceError):
         _ = [row async for row in query[int](t"SELECT 1; SELECT 2").fetch(conn, batch_size=2)]
     assert await query[int](t"SELECT count(*) FROM users").one(conn) == 3
+
+
+@pytest.mark.asyncio
+async def test_a_newtype_is_accepted_wherever_its_base_is(conn: Connection) -> None:
+    await seed(conn)
+    wanted = UserId(2)
+    assert await query[UserId](t"SELECT id FROM users WHERE id = {wanted}").one(conn) == wanted
+    assert await query[Keyed](t"SELECT id, name FROM users WHERE id = {wanted}").one(conn) == Keyed(wanted, "grace")
+    assert await query[tuple[UserId | None, str]](t"SELECT NULL, 'a'").one(conn) == (None, "a")
+
+
+class Mood(StrEnum):
+    SAD = "sad"
+
+
+@dataclass
+class Feeling:
+    mood: Mood
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "row_type",
+    [Mood, Mood | None, tuple[int, Mood], list[Mood], Feeling],
+    ids=["scalar", "optional", "tuple", "list", "named"],
+)
+async def test_a_str_enum_is_refused(conn: Connection, row_type: object) -> None:
+    statement = query[row_type](t"SELECT 'sad' AS mood")  # ty: ignore[invalid-type-form]
+    with pytest.raises(InterfaceError, match=r"`Mood` is a `StrEnum`.*SQLite has no enum type; annotate `str`"):
+        await statement.all(conn)
+    with pytest.raises(InterfaceError, match="SQLite has no enum type"):
+        _ = [row async for row in statement.fetch(conn)]
+
+
+async def names(conn: Connection) -> list[str]:
+    return await query[str](t"SELECT name FROM users ORDER BY id").all(conn)
+
+
+@pytest.mark.asyncio
+async def test_execute_script_runs_every_statement(conn: Connection) -> None:
+    table = "users"
+    results = await query_unchecked(
+        t"CREATE TABLE {table:ident} (id INTEGER PRIMARY KEY, name TEXT);"
+        t" INSERT INTO users (name) VALUES ('a;b'), ('c');;"
+        t" UPDATE users SET name = name; DELETE FROM users WHERE name = 'c'; -- done",
+    ).execute_script(conn)
+    assert results == [QueryResult(rows_affected=count) for count in (0, 2, 2, 1)]
+    assert await names(conn) == ["a;b"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("script", [t"", t"   ", t";;", t"-- nothing", t"/* nothing */;"])
+async def test_execute_script_of_no_statement_returns_no_result(conn: Connection, script: Template) -> None:
+    assert await query_unchecked(script).execute_script(conn) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("script", "error", "match"),
+    [
+        (t"INSERT INTO users (id, name) VALUES (9, 'x'); INSERT INTO missing VALUES (1)", DatabaseError, "missing"),
+        (
+            t"INSERT INTO users (id, name) VALUES (9, 'x'); INSERT INTO users (id, name) VALUES (1, 'x')",
+            DatabaseError,
+            "UNIQUE",
+        ),
+        (t"INSERT INTO users (id, name) VALUES (9, 'x'); SELECT 1", InterfaceError, "returns rows"),
+        (
+            t"INSERT INTO users (id, name) VALUES (9, 'x'); DELETE FROM users WHERE id = ?1",
+            TypeError,
+            "in static SQL is a parameter",
+        ),
+        (t"INSERT INTO users (id, name) VALUES (9, 'x'); COMMIT", InterfaceError, "may not begin, end"),
+        (t"BEGIN; DELETE FROM users", InterfaceError, "may not begin, end"),
+        (t"DELETE FROM users; SAVEPOINT a", InterfaceError, "may not begin, end"),
+    ],
+)
+async def test_a_failing_script_keeps_nothing(
+    conn: Connection, script: Template, error: type[Exception], match: str
+) -> None:
+    await seed(conn)
+    with pytest.raises(error, match=match):
+        await query_unchecked(script).execute_script(conn)
+    assert await names(conn) == ["ada", "grace", "edsger"]
+    # the connection is idle again and takes a transaction of its own
+    async with conn.transaction():
+        await query(t"DELETE FROM users WHERE id = 1").execute(conn)
+    assert await names(conn) == ["grace", "edsger"]
+
+
+@pytest.mark.asyncio
+async def test_execute_script_rejects_an_interpolated_value(conn: Connection) -> None:
+    await seed(conn)
+    name = "ada'; DELETE FROM users; --"
+    with pytest.raises(InterfaceError, match="no interpolated values"):
+        await query_unchecked(t"DELETE FROM users; INSERT INTO users (name) VALUES ({name})").execute_script(conn)
+    assert await names(conn) == ["ada", "grace", "edsger"]
+
+
+@pytest.mark.asyncio
+async def test_execute_script_follows_the_enclosing_transaction(conn: Connection) -> None:
+    await seed(conn)
+    async with conn.transaction() as tx:
+        await query_unchecked(t"DELETE FROM users WHERE id = 1; DELETE FROM users WHERE id = 2").execute_script(tx)
+        await tx.rollback()
+    assert await names(conn) == ["ada", "grace", "edsger"]
+    async with conn.transaction() as tx:
+        await query_unchecked(t"DELETE FROM users WHERE id = 1").execute_script(tx)
+    assert await names(conn) == ["grace", "edsger"]
+
+
+@pytest.mark.asyncio
+async def test_a_failing_script_in_a_transaction_rolls_the_transaction_back(conn: Connection) -> None:
+    await seed(conn)
+
+    async def swallow() -> None:
+        async with conn.transaction() as tx:
+            await query(t"DELETE FROM users WHERE id = 3").execute(tx)
+            with pytest.raises(DatabaseError):
+                await query_unchecked(t"DELETE FROM users; INSERT INTO missing VALUES (1)").execute_script(tx)
+
+    with pytest.raises(InterfaceError, match="swallowed"):
+        await swallow()
+    assert await names(conn) == ["ada", "grace", "edsger"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("in_transaction", [False, True])
+async def test_cancelling_a_script_keeps_nothing(conn: Connection, in_transaction: bool) -> None:  # ruff: ignore[boolean-type-hint-positional-argument]
+    await seed(conn)
+    script = query_unchecked(
+        t"DELETE FROM users;"
+        t" INSERT INTO empty (id) SELECT n FROM (WITH RECURSIVE c(n) AS"
+        t" (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 1000000000000) SELECT n FROM c)",
+    )
+    await query(t"CREATE TABLE empty (id INTEGER)").execute(conn)
+
+    async def run() -> None:
+        if in_transaction:
+            async with conn.transaction() as tx:
+                await script.execute_script(tx)
+        else:
+            await script.execute_script(conn)
+
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(run(), timeout=0.2)
+    assert await names(conn) == ["ada", "grace", "edsger"]
+
+
+@pytest.mark.asyncio
+async def test_the_statement_timeout_stops_a_script(tmp_path: Path) -> None:
+    options = ConnectOptions(path=str(tmp_path / "t.db"), mode="rwc", statement_timeout=0.2)
+    async with await connect(options) as conn:
+        script = query_unchecked(
+            t"CREATE TABLE t (n INTEGER);"
+            t" INSERT INTO t WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 1000000000000)"
+            t" SELECT n FROM c",
+        )
+        with pytest.raises(DatabaseError) as info:
+            await script.execute_script(conn)
+        assert info.value.sqlstate == "57014"
+        tables = query[int](t"SELECT count(*) FROM sqlite_schema WHERE name = 't'")
+        assert await tables.one(conn) == 0

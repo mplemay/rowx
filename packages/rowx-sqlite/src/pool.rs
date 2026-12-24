@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::plain::{PlainFlag, PlainShape, plain};
 use pyo3::prelude::*;
 use pyo3::types::PyList;
 use pyo3_async_runtimes::tokio::future_into_py;
@@ -15,7 +16,6 @@ use rowx_sqlite::pool::{Pool as SqlitePool, PoolOptions, SqliteManager, acquire}
 use crate::conn::{Connection, Core, options_from_py};
 use crate::errors::{Failure, SqliteError, to_py_err};
 use crate::exec::{self, FetchArgs};
-use crate::named::RowShape;
 use crate::stream::{RowStream, StreamArgs};
 
 // a pool failure as the caller sees it
@@ -199,21 +199,21 @@ impl Pool {
         py: Python<'py>,
         sql: String,
         params: &Bound<'py, PyList>,
-        mask: Option<Vec<u8>>,
+        mask: Option<Vec<PlainFlag>>,
         scalar: bool,
         limit_one: bool,
         arity: Option<usize>,
-        shape: Option<Py<RowShape>>,
+        shape: Option<PlainShape>,
     ) -> PyResult<Bound<'py, PyAny>> {
         self.check_process(py)?;
         let params = crate::codec::extract_all(py, params)?;
         let args = FetchArgs {
             sql,
-            mask,
+            mask: mask.map(plain),
             scalar,
             limit_one,
             arity,
-            shape,
+            shape: shape.map(|shape| shape.0),
         };
         let pool = self.inner.clone();
         let hook = Hook::default();
@@ -268,6 +268,29 @@ impl Pool {
         Ok(future)
     }
 
+    #[pyo3(name = "_execute_script")]
+    fn execute_script<'py>(&self, py: Python<'py>, sql: String) -> PyResult<Bound<'py, PyAny>> {
+        self.check_process(py)?;
+        let pool = self.inner.clone();
+        let hook = Hook::default();
+        let watched = hook.clone();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&cancelled);
+        let future = future_into_py(py, async move {
+            let pooled = acquire(&pool).await.map_err(pool_error)?;
+            if flag.load(Ordering::Acquire) {
+                return Err(pool_error(CoreError::Closed));
+            }
+            let core = Arc::new(Core::pooled(&pool, &pooled).map_err(pool_error)?);
+            let result = exec::run_execute_script(core, hook, sql).await;
+            drop(pooled);
+            result
+        })?;
+        watch(&future, watched)?;
+        watch_flag(&future, cancelled)?;
+        Ok(future)
+    }
+
     // the argument list is fixed by Executor._stream in packages/rowx-core/src/rowx_core/_executor.py
     #[allow(clippy::too_many_arguments)]
     #[pyo3(name = "_stream")]
@@ -276,20 +299,20 @@ impl Pool {
         py: Python<'_>,
         sql: String,
         params: &Bound<'_, PyList>,
-        mask: Option<Vec<u8>>,
+        mask: Option<Vec<PlainFlag>>,
         scalar: bool,
         arity: Option<usize>,
         batch_size: usize,
-        shape: Option<Py<RowShape>>,
+        shape: Option<PlainShape>,
     ) -> PyResult<RowStream> {
         self.check_process(py)?;
         let args = StreamArgs {
             sql,
-            mask,
+            mask: mask.map(plain),
             scalar,
             arity,
             batch_size,
-            shape,
+            shape: shape.map(|shape| shape.0),
         };
         RowStream::for_pool(py, self.inner.clone(), params, args)
     }

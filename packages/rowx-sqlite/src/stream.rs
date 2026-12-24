@@ -9,6 +9,7 @@ use pyo3_async_runtimes::tokio::future_into_py;
 use rowx_core::error::CoreError;
 use rowx_py_core::errors::interface_error;
 use rowx_py_core::exec::{on_cancel, watch};
+use rowx_py_core::row::ColumnFlag;
 use rowx_py_core::row::{Layout, nullable_mask};
 use rowx_sqlite::cancel::{self, Hook};
 use rowx_sqlite::exec::{Batch, Param, RowBatches, StreamLimits, Streaming};
@@ -27,7 +28,7 @@ type Opened = Result<RowBatches, Failure>;
 pub(crate) struct StreamArgs {
     pub sql: String,
     // per-column flags, see `FetchArgs`
-    pub mask: Option<Vec<u8>>,
+    pub mask: Option<Vec<ColumnFlag>>,
     pub scalar: bool,
     pub arity: Option<usize>,
     pub batch_size: usize,
