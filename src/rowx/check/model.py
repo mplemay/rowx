@@ -67,6 +67,14 @@ class Span:
     end_col: int
 
 
+# what `--fix` writes at `span`, a row type annotation: `type_name` of None keeps the written type
+@dataclass(slots=True, kw_only=True, frozen=True)
+class Rewrite:
+    span: Span
+    type_name: str | None
+    nullable: bool
+
+
 @dataclass(slots=True, kw_only=True, frozen=True)
 class Diagnostic:
     rule: Rule

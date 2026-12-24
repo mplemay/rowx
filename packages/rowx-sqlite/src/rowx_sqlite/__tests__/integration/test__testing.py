@@ -135,6 +135,110 @@ def test_pool(rowx_pool):
 """
 
 
+# each file appends its own tag, so the table records the order the files ran in
+FIXTURES_INNER: Final[str] = """
+import asyncio
+
+import pytest
+
+from rowx import query_unchecked
+
+pytestmark = pytest.mark.rowx_fixtures("module")
+
+
+def tags(conn):
+    rows = asyncio.run(query_unchecked[tuple[str]](t"SELECT tag FROM log ORDER BY id").all(conn))
+    return [tag for (tag,) in rows]
+
+
+class Base:
+    pass
+
+
+@pytest.mark.rowx_fixtures("classes")
+class TestClass(Base):
+    @pytest.mark.rowx_fixtures("first", "../shared/second.sql", "beside.sql")
+    def test_every_level(self, rowx_connection):
+        assert tags(rowx_connection) == ["module", "classes", "first", "a;b", "second", "beside"]
+
+    def test_class_and_module(self, rowx_pool):
+        assert tags(rowx_pool) == ["module", "classes"]
+
+
+@pytest.mark.parametrize("expected", [pytest.param("second", marks=pytest.mark.rowx_fixtures("../shared/second.sql"))])
+def test_parameter(rowx_connection, expected):
+    assert tags(rowx_connection) == ["module", expected]
+
+
+def test_module_only(rowx_connection):
+    assert tags(rowx_connection) == ["module"]
+    sql = t"SELECT name FROM sqlite_master WHERE name LIKE '!_rowx%' ESCAPE '!' ORDER BY name"
+    rows = asyncio.run(query_unchecked[tuple[str]](sql).all(rowx_connection))
+    # only the migrations' own history: the one the fixtures were loaded under is gone
+    assert rows == [("_rowx_migrations",)]
+
+
+def test_without_a_database():
+    pass
+"""
+
+# the same key in every test, so a row that outlived its test would be a constraint error or a wrong count
+ISOLATION_INNER: Final[str] = """
+import asyncio
+
+import pytest
+
+from rowx import query_unchecked
+
+
+def tags(conn):
+    rows = asyncio.run(query_unchecked[tuple[str]](t"SELECT tag FROM log ORDER BY id").all(conn))
+    return [tag for (tag,) in rows]
+
+
+@pytest.mark.rowx_fixtures("one")
+def test_one(rowx_connection):
+    assert tags(rowx_connection) == ["one"]
+
+
+@pytest.mark.rowx_fixtures("two")
+def test_two(rowx_connection):
+    assert tags(rowx_connection) == ["two"]
+
+
+def test_unmarked(rowx_connection):
+    assert tags(rowx_connection) == []
+"""
+
+FAILING_INNER: Final[str] = """
+import pytest
+
+
+@pytest.mark.rowx_fixtures("one", "broken")
+def test_broken(rowx_database_url):
+    raise AssertionError("the body must not run")
+
+
+@pytest.mark.rowx_fixtures("one", "absent")
+def test_absent(rowx_database_url):
+    raise AssertionError("the body must not run")
+
+
+@pytest.mark.rowx_fixtures()
+def test_no_names(rowx_database_url):
+    raise AssertionError("the body must not run")
+
+
+@pytest.mark.rowx_fixtures(path="one")
+def test_keyword(rowx_database_url):
+    raise AssertionError("the body must not run")
+
+
+def test_unmarked(rowx_database_url):
+    pass
+"""
+
+
 class CountingMigrations(SqliteMigrations):
     runs = 0
 
@@ -183,6 +287,12 @@ class Project:
         return sorted(
             path.name for path in self.cache.iterdir() if TMP_MARKER in path.name or path.name.endswith(HOLD_SUFFIX)
         )
+
+    # `name` is relative to the directory of the inner test modules that use it
+    def write_fixture(self, name: str, sql: str) -> None:
+        path = self.pytester.path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(sql, encoding="utf-8")
 
     def urls(self) -> list[str]:
         path = self.pytester.path / "urls.txt"
@@ -462,3 +572,60 @@ def test_a_cancel_while_the_hold_is_taken_leaves_no_hold_file(tmp_path: Path, mo
 
     asyncio.run(scenario())
     assert not list((tmp_path / CACHE_NAME).glob(f"*{HOLD_SUFFIX}"))
+
+
+def tag(value: str) -> str:
+    # a fixture file has no parameters, and the values are this module's own
+    return f"INSERT INTO log (tag) VALUES ('{value}');\n"  # ruff: ignore[hardcoded-sql-expression]
+
+
+def test_fixtures_load_in_order_from_the_module_down_to_the_test(project: Project) -> None:
+    project.write_migration(2, "CREATE TABLE log (id INTEGER PRIMARY KEY, tag TEXT NOT NULL);")
+    # beside the test module, not the rootdir
+    project.write_fixture("nested/fixtures/module.sql", tag("module"))
+    project.write_fixture("nested/fixtures/classes.sql", tag("classes"))
+    project.write_fixture("nested/fixtures/first.sql", f"-- a file of many statements\n{tag('first')}{tag('a;b')}")
+    project.write_fixture("shared/second.sql", tag("second"))
+    project.write_fixture("nested/beside.sql", tag("beside"))
+    project.write_fixture("nested/test_fixtures.py", FIXTURES_INNER)
+    project.run("--strict-markers", "nested/test_fixtures.py").assert_outcomes(passed=5)
+
+
+def test_fixtures_reach_only_their_own_test(project: Project) -> None:
+    project.write_migration(2, "CREATE TABLE log (id INTEGER PRIMARY KEY, tag TEXT NOT NULL UNIQUE);")
+    project.write_fixture("fixtures/one.sql", tag("one"))
+    project.write_fixture("fixtures/two.sql", tag("two"))
+    project.write_fixture("test_isolation.py", ISOLATION_INNER)
+    project.run("test_isolation.py").assert_outcomes(passed=3)
+    # the template never saw them
+    with closing(sqlite3.connect(project.cache / f"{project.template()}.db")) as raw:
+        assert raw.execute("SELECT count(*) FROM log").fetchone() == (0,)
+
+
+def test_fixtures_never_use_a_table_the_project_has(project: Project) -> None:
+    project.pytester.makepyprojecttoml(
+        '[tool.pytest.ini_options]\n\n[tool.rowx.migrate]\ndir = "migrations"\ntable = "_rowx_fixtures"\n'
+    )
+    project.write_migration(2, "CREATE TABLE log (id INTEGER PRIMARY KEY, tag TEXT NOT NULL UNIQUE);")
+    project.write_fixture("fixtures/one.sql", tag("one"))
+    project.write_fixture("fixtures/two.sql", tag("two"))
+    project.write_fixture("test_isolation.py", ISOLATION_INNER)
+    project.run("test_isolation.py").assert_outcomes(passed=3)
+
+
+def test_a_bad_fixture_fails_its_test_with_the_file_and_the_test(project: Project) -> None:
+    project.write_migration(2, "CREATE TABLE log (id INTEGER PRIMARY KEY, tag TEXT NOT NULL);")
+    project.write_fixture("fixtures/one.sql", tag("one"))
+    project.write_fixture("fixtures/broken.sql", tag("broken") + "INSERT INTO nowhere VALUES (1);")  # ruff: ignore[hardcoded-sql-expression]
+    project.write_fixture("test_failing.py", FAILING_INNER)
+    result = project.run("test_failing.py")
+    result.assert_outcomes(passed=1, errors=4)
+    broken = project.pytester.path / "fixtures" / "broken.sql"
+    absent = project.pytester.path / "fixtures" / "absent.sql"
+    result.stdout.fnmatch_lines([f"*rowx: test_failing.py::test_broken: the SQL fixture {broken} failed: *nowhere*"])
+    result.stdout.fnmatch_lines([
+        f"*rowx: test_failing.py::test_absent: no SQL fixture file {absent} (declared as 'absent')*"
+    ])
+    for name in ("test_no_names", "test_keyword"):
+        result.stdout.fnmatch_lines([f"*rowx: test_failing.py::{name}: rowx_fixtures takes one or more file names*"])
+    assert project.leftovers() == []

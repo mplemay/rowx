@@ -11,7 +11,7 @@ import pytest
 from rowx_core.migrations import Migration, discover_migrations
 
 from rowx.check.config import DEFAULT_MIGRATE_TABLE
-from rowx.testing import TEMPLATE_PREFIX, blocking, project_prefix, template_name
+from rowx.testing import TEMPLATE_PREFIX, blocking, fixture_path, project_prefix, template_name
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -172,3 +172,17 @@ def test_an_interrupt_cancels_the_work_and_runs_its_cleanup_before_returning_con
         blocking(work())
     assert outcome == ["cancelled"]
     assert time.monotonic() - started < LONG_WAIT / 2
+
+
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("users", "fixtures/users.sql"),
+        ("users.v2", "fixtures/users.v2.sql"),
+        ("users.sql", "users.sql"),
+        ("./users", "users"),
+        ("data/users.sql", "data/users.sql"),
+    ],
+)
+def test_a_bare_fixture_name_is_a_file_in_the_fixtures_directory(tmp_path: Path, name: str, expected: str) -> None:
+    assert fixture_path(tmp_path, name) == tmp_path / expected

@@ -200,6 +200,89 @@ ANYIO_INNER: Final[str] = textwrap.dedent(
 )
 
 
+# each file appends its own tag, so the identity column records the order the files ran in
+FIXTURES_INNER: Final[str] = textwrap.dedent(
+    """
+    import asyncio
+
+    import pytest
+
+    from rowx import query_unchecked
+
+    pytestmark = pytest.mark.rowx_fixtures("module")
+
+
+    def tags(conn):
+        sql = t"SELECT tag FROM {TABLE:ident} ORDER BY n"
+        return [tag for (tag,) in asyncio.run(query_unchecked[tuple[str]](sql).all(conn))]
+
+
+    @pytest.mark.rowx_fixtures("classes")
+    class TestClass:
+        @pytest.mark.rowx_fixtures("first", "beside.sql")
+        def test_every_level(self, rowx_connection):
+            assert tags(rowx_connection) == ["module", "classes", "first", "a;b", "beside"]
+
+
+    def test_module_only(rowx_connection):
+        assert tags(rowx_connection) == ["module"]
+        sql = t"SELECT count(*) FROM pg_catalog.pg_class WHERE starts_with(relname, '_rowx_fixtures')"
+        assert asyncio.run(query_unchecked[tuple[int]](sql).one(rowx_connection)) == (0,)
+    """
+)
+
+
+ISOLATION_INNER: Final[str] = textwrap.dedent(
+    """
+    import asyncio
+
+    import pytest
+
+    from rowx import query_unchecked
+
+
+    def tags(conn):
+        sql = t"SELECT tag FROM {TABLE:ident} ORDER BY n"
+        return [tag for (tag,) in asyncio.run(query_unchecked[tuple[str]](sql).all(conn))]
+
+
+    @pytest.mark.rowx_fixtures("one")
+    def test_one(rowx_connection):
+        assert tags(rowx_connection) == ["one"]
+
+
+    @pytest.mark.rowx_fixtures("two")
+    def test_two(rowx_connection):
+        assert tags(rowx_connection) == ["two"]
+
+
+    def test_unmarked(rowx_connection):
+        assert tags(rowx_connection) == []
+    """
+)
+
+
+FAILING_INNER: Final[str] = textwrap.dedent(
+    """
+    import pytest
+
+
+    @pytest.mark.rowx_fixtures("one", "broken")
+    def test_broken(rowx_database_url):
+        raise AssertionError("the body must not run")
+
+
+    @pytest.mark.rowx_fixtures("absent")
+    def test_absent(rowx_database_url):
+        raise AssertionError("the body must not run")
+
+
+    def test_unmarked(rowx_database_url):
+        pass
+    """
+)
+
+
 # counts every template build, across xdist workers, in a file
 COUNTING_CONFTEST: Final[str] = textwrap.dedent(
     """
@@ -1233,3 +1316,60 @@ def test_embedded_teardown_does_not_wait_for_a_statement_a_test_leaked(embedded_
     # the instance is abandoned, so the statement's 120 s are not waited for
     assert float((path / "teardown.txt").read_text(encoding="utf-8")) < 5
     # (the fixture checks that no instance or directory outlives the session)
+
+
+# a table whose identity column records the order of its rows, and a writer of one fixture that adds a tag to it
+def fixture_log(created: AnyProject, constraint: str = "") -> Callable[..., None]:
+    log = f"{created.table}_log"
+    created.write_migration(
+        2, f"CREATE TABLE {log} (n int4 GENERATED ALWAYS AS IDENTITY, tag text NOT NULL {constraint});"
+    )
+    directory = created.pytester.path / "fixtures"
+    directory.mkdir()
+
+    def write(path: Path, *tags: str, then: str = "") -> None:
+        # a fixture file has no parameters, and the values are this module's own
+        body = "".join(f"INSERT INTO {log} (tag) VALUES ('{value}');\n" for value in tags)  # ruff: ignore[hardcoded-sql-expression]
+        (created.pytester.path / path).write_text(body + then, encoding="utf-8")
+
+    return write
+
+
+def write_module(created: AnyProject, name: str, source: str) -> None:
+    (created.pytester.path / name).write_text(f'TABLE = "{created.table}_log"\n{source}', encoding="utf-8")
+
+
+@db_test
+def test_fixtures_load_in_order_from_the_module_down_to_the_test(plugin_project: AnyProject) -> None:
+    write = fixture_log(plugin_project)
+    write(Path("fixtures/module.sql"), "module")
+    write(Path("fixtures/classes.sql"), "classes")
+    # a body with semicolons of its own, which only the server can split
+    write(Path("fixtures/first.sql"), "first", "a;b", then="DO $$ BEGIN PERFORM 1; PERFORM 2; END $$;\n")
+    write(Path("beside.sql"), "beside")
+    write_module(plugin_project, "test_fixtures.py", FIXTURES_INNER)
+    plugin_project.run("--rowx-keep-templates", "--strict-markers", "test_fixtures.py").assert_outcomes(passed=2)
+
+
+@db_test
+def test_fixtures_reach_only_their_own_test(plugin_project: AnyProject) -> None:
+    write = fixture_log(plugin_project, "UNIQUE")
+    write(Path("fixtures/one.sql"), "one")
+    write(Path("fixtures/two.sql"), "two")
+    write_module(plugin_project, "test_isolation.py", ISOLATION_INNER)
+    plugin_project.run("--rowx-keep-templates", "test_isolation.py").assert_outcomes(passed=3)
+
+
+@db_test
+def test_a_bad_fixture_fails_its_test_with_the_file_and_the_test(plugin_project: AnyProject) -> None:
+    write = fixture_log(plugin_project)
+    write(Path("fixtures/one.sql"), "one")
+    write(Path("fixtures/broken.sql"), "broken", then="INSERT INTO nowhere VALUES (1);\n")
+    write_module(plugin_project, "test_failing.py", FAILING_INNER)
+    result = plugin_project.run("--rowx-keep-templates", "test_failing.py")
+    result.assert_outcomes(passed=1, errors=2)
+    broken = plugin_project.pytester.path / "fixtures" / "broken.sql"
+    absent = plugin_project.pytester.path / "fixtures" / "absent.sql"
+    # without the `rowx: ` prefix, which is masked when it is also the server's password
+    result.stdout.fnmatch_lines([f"*: test_failing.py::test_broken: the SQL fixture {broken} failed: *nowhere*"])
+    result.stdout.fnmatch_lines([f"*rowx: test_failing.py::test_absent: no SQL fixture file {absent}*"])

@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from rowx_core.backend import Failure
+    from rowx_sqlite.__tests__.conftest import CheckProject
 
 
 @pytest_asyncio.fixture
@@ -273,3 +274,27 @@ async def test_a_newtype_is_checked_as_its_base(tmp_path: Path) -> None:
     assert [(report.diagnostic.rule, report.diagnostic.span.line) for report in result.reports] == [
         ("type-mismatch", 5)
     ]
+
+
+def test_the_checker_leaves_an_unchecked_script_alone(project: CheckProject) -> None:
+    project.write("""\
+from rowx import query_unchecked
+
+
+async def run(conn) -> None:
+    await query_unchecked(t"CREATE TABLE made (n); INSERT INTO made VALUES (1)").execute_script(conn)
+""")
+    assert project.check() == (0, "", "")
+
+
+def test_the_checker_still_rejects_a_script_in_a_checked_query(project: CheckProject) -> None:
+    project.write("""\
+from rowx import query
+
+
+async def run(conn) -> None:
+    await query(t"DELETE FROM loose; DELETE FROM loose").execute(conn)
+""")
+    code, out, _ = project.check()
+    assert code == 1
+    assert "error[sql-error]" in out
