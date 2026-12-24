@@ -17,6 +17,7 @@ use rowx_postgres::dsn::ConnectOptions;
 use rowx_postgres::error::Error;
 use rowx_postgres::pipeline::{Pipeline as PgPipeline, Teardown};
 use rowx_postgres::pool::{Pool as PgPool, Pooled};
+use rowx_py_core::row::ColumnFlag;
 use tokio::runtime::Handle;
 use tokio::sync::Mutex;
 
@@ -158,7 +159,7 @@ impl Connection {
         py: Python<'py>,
         sql: String,
         params: &Bound<'py, PyList>,
-        mask: Option<Vec<u8>>,
+        mask: Option<Vec<ColumnFlag>>,
         scalar: bool,
         limit_one: bool,
         arity: Option<usize>,
@@ -183,7 +184,7 @@ impl Connection {
         py: Python<'_>,
         sql: String,
         params: &Bound<'_, PyList>,
-        mask: Option<Vec<u8>>,
+        mask: Option<Vec<ColumnFlag>>,
         scalar: bool,
         arity: Option<usize>,
         batch_size: usize,

@@ -26,6 +26,7 @@ class _DescribedColumn:
     reason: NullReason
     reason_detail: str | None
     element_key: str | None
+    enum_labels: list[str] | None
     raw_name: str
 
 
@@ -38,6 +39,7 @@ def _column(raw_name: str) -> _DescribedColumn:
         reason="Computed",
         reason_detail=None,
         element_key=None,
+        enum_labels=None,
         raw_name=raw_name,
     )
 

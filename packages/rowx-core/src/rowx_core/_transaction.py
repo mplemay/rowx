@@ -11,7 +11,7 @@ if TYPE_CHECKING:
 
     from rowx_core._connection import BaseConnection, NativeConnection
     from rowx_core._executor import StreamHandle
-    from rowx_core._rowplan import ShapeSpec
+    from rowx_core._rowplan import ColumnFlag, ShapeSpec
     from rowx_core._template import Compiler
 
 
@@ -105,7 +105,7 @@ class BaseTransaction[I: NativeConnection[Any], S]:
         self,
         sql: str,
         params: list[object],
-        mask: Sequence[int] | None,
+        mask: Sequence[ColumnFlag] | None,
         scalar: bool,  # ruff: ignore[boolean-type-hint-positional-argument]
         limit_one: bool,  # ruff: ignore[boolean-type-hint-positional-argument]
         arity: int | None,
@@ -119,7 +119,7 @@ class BaseTransaction[I: NativeConnection[Any], S]:
         self,
         sql: str,
         params: list[object],
-        mask: Sequence[int] | None,
+        mask: Sequence[ColumnFlag] | None,
         scalar: bool,  # ruff: ignore[boolean-type-hint-positional-argument]
         arity: int | None,
         batch_size: int,

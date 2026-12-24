@@ -9,6 +9,7 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from rowx_core import ShapeSpec
+    from rowx_core._rowplan import ColumnFlag
 
 
 @dataclass(slots=True, kw_only=True, frozen=True)
@@ -63,7 +64,7 @@ class FakeExecutor(Executor):
         self,
         sql: str,
         params: list[object],
-        mask: Sequence[int] | None,
+        mask: Sequence[ColumnFlag] | None,
         scalar: bool,
         limit_one: bool,
         arity: int | None,
@@ -77,7 +78,7 @@ class FakeExecutor(Executor):
         self,
         sql: str,
         params: list[object],
-        mask: Sequence[int] | None,
+        mask: Sequence[ColumnFlag] | None,
         scalar: bool,
         arity: int | None,
         batch_size: int,

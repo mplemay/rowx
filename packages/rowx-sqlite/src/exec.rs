@@ -9,6 +9,7 @@ use rowx_core::error::CoreError;
 use rowx_core::state::State;
 use rowx_py_core::errors::interface_error;
 use rowx_py_core::exec::{on_cancel, watch};
+use rowx_py_core::row::ColumnFlag;
 use rowx_py_core::row::{self, Layout, nullable_mask};
 use rowx_sqlite::cancel::{self, Hook};
 use rowx_sqlite::conn::Connection as SqliteConnection;
@@ -24,8 +25,8 @@ use crate::named::{RowShape, layout_named};
 #[derive(Debug)]
 pub(crate) struct FetchArgs {
     pub sql: String,
-    // one flag byte per column: bit 0 is nullable
-    pub mask: Option<Vec<u8>>,
+    // one per column: bit 0 is nullable
+    pub mask: Option<Vec<ColumnFlag>>,
     pub scalar: bool,
     pub limit_one: bool,
     pub arity: Option<usize>,

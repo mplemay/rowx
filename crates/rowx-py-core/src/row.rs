@@ -14,6 +14,39 @@ pub const NULLABLE: u8 = 1;
 /// `rowx_postgres.Interval`). A backend names it where it reads it.
 pub const BACKEND: u8 = 2;
 
+/// The `StrEnum` a column is read as: its class name and its label-to-member dict.
+#[derive(Debug)]
+pub struct Members {
+    pub name: String,
+    pub by_label: Py<PyDict>,
+}
+
+/// One column's flags as Python passes them: the bits, or `(bits, name, by_label)` for a `StrEnum`
+/// column.
+#[derive(Debug, Clone, Default)]
+pub struct ColumnFlag {
+    pub bits: u8,
+    pub members: Option<Arc<Members>>,
+}
+
+impl<'a, 'py> FromPyObject<'a, 'py> for ColumnFlag {
+    type Error = PyErr;
+
+    fn extract(obj: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
+        if !obj.is_instance_of::<PyTuple>() {
+            return Ok(Self {
+                bits: obj.extract()?,
+                members: None,
+            });
+        }
+        let (bits, name, by_label): (u8, String, Py<PyDict>) = obj.extract()?;
+        Ok(Self {
+            bits,
+            members: Some(Arc::new(Members { name, by_label })),
+        })
+    }
+}
+
 /// How a row becomes Python.
 #[derive(Debug, Default)]
 pub enum RowForm {
@@ -27,8 +60,8 @@ pub enum RowForm {
 #[derive(Debug, Default)]
 pub struct Layout {
     pub form: RowForm,
-    // one flag byte per column; see `NULLABLE` and `BACKEND`
-    pub flags: Vec<u8>,
+    // one per column; see `NULLABLE` and `BACKEND`
+    pub flags: Vec<ColumnFlag>,
     // a named row: the field each column fills (`None` passes through)
     pub targets: Vec<Option<usize>>,
     // a named row built by a validator: the key of each column
@@ -37,7 +70,7 @@ pub struct Layout {
 
 impl Layout {
     #[must_use]
-    pub fn new(scalar: bool, flags: Option<&[u8]>) -> Self {
+    pub fn new(scalar: bool, flags: Option<&[ColumnFlag]>) -> Self {
         Self {
             form: if scalar {
                 RowForm::Scalar
@@ -76,7 +109,11 @@ impl Layout {
         let flags = mapping
             .columns
             .iter()
-            .map(|field| field.and_then(|f| shape.flags.get(f).copied()).unwrap_or(0))
+            .map(|field| {
+                field
+                    .and_then(|f| shape.flags.get(f).cloned())
+                    .unwrap_or_default()
+            })
             .collect();
         let keys = if matches!(shape.form, Form::Validator { .. }) {
             names
@@ -97,8 +134,8 @@ impl Layout {
 
 /// The nullability half of the per-column flags.
 #[must_use]
-pub fn nullable_mask(flags: &[u8]) -> Vec<bool> {
-    flags.iter().map(|flag| flag & NULLABLE != 0).collect()
+pub fn nullable_mask(flags: &[ColumnFlag]) -> Vec<bool> {
+    flags.iter().map(|flag| flag.bits & NULLABLE != 0).collect()
 }
 
 /// One result row as Python, read through `cell`. `row_index` is the row's position in the returned

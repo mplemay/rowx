@@ -129,8 +129,8 @@ The v1 SQLite backend leaves these out. Each is a decision, not an oversight.
   table of the same name is checked as the `main` one. Qualify the name (`main.t`, `temp.t`) or avoid shadowing.
 - **Parameters are untyped.** There is no `param-type-mismatch`, and a naive or aware `datetime` mismatch surfaces as a
   `DecodeError` when read ([Type mapping](reference/type-mapping.md#sqlite)).
-- **`DECIMAL` and `JSON` columns are lossy** through SQLite's numeric affinity, and there is no column type override
-  ([#302](https://github.com/mplemay/rowx/issues/302)).
+- **`DECIMAL` and `JSON` columns are lossy** through SQLite's numeric affinity, and rowx has no column type override
+  or custom codec, by [decision](https://github.com/mplemay/rowx/issues/302).
 - **One writer at a time**, and a cancel during a lock wait ends after the busy timeout.
 - **A `-- no-transaction` migration is not locked.** A second migrator that starts meanwhile fails `Dirty`.
 

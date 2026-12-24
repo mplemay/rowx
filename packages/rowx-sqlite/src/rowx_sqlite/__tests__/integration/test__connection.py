@@ -1,7 +1,8 @@
 import asyncio
 from dataclasses import dataclass
+from enum import StrEnum
 from string.templatelib import Interpolation, Template
-from typing import TYPE_CHECKING, NamedTuple, TypedDict
+from typing import TYPE_CHECKING, NamedTuple, NewType, TypedDict
 
 import pytest
 from rowx_core.errors import (
@@ -35,6 +36,15 @@ class UserRow(NamedTuple):
 
 class UserDict(TypedDict):
     id: int
+    name: str
+
+
+UserId = NewType("UserId", int)
+
+
+@dataclass
+class Keyed:
+    id: UserId
     name: str
 
 
@@ -562,6 +572,38 @@ async def test_several_statements_are_refused_at_run_time_before_any_runs(conn: 
     with pytest.raises(InterfaceError):
         _ = [row async for row in query[int](t"SELECT 1; SELECT 2").fetch(conn, batch_size=2)]
     assert await query[int](t"SELECT count(*) FROM users").one(conn) == 3
+
+
+@pytest.mark.asyncio
+async def test_a_newtype_is_accepted_wherever_its_base_is(conn: Connection) -> None:
+    await seed(conn)
+    wanted = UserId(2)
+    assert await query[UserId](t"SELECT id FROM users WHERE id = {wanted}").one(conn) == wanted
+    assert await query[Keyed](t"SELECT id, name FROM users WHERE id = {wanted}").one(conn) == Keyed(wanted, "grace")
+    assert await query[tuple[UserId | None, str]](t"SELECT NULL, 'a'").one(conn) == (None, "a")
+
+
+class Mood(StrEnum):
+    SAD = "sad"
+
+
+@dataclass
+class Feeling:
+    mood: Mood
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "row_type",
+    [Mood, Mood | None, tuple[int, Mood], list[Mood], Feeling],
+    ids=["scalar", "optional", "tuple", "list", "named"],
+)
+async def test_a_str_enum_is_refused(conn: Connection, row_type: object) -> None:
+    statement = query[row_type](t"SELECT 'sad' AS mood")  # ty: ignore[invalid-type-form]
+    with pytest.raises(InterfaceError, match=r"`Mood` is a `StrEnum`.*SQLite has no enum type; annotate `str`"):
+        await statement.all(conn)
+    with pytest.raises(InterfaceError, match="SQLite has no enum type"):
+        _ = [row async for row in statement.fetch(conn)]
 
 
 async def names(conn: Connection) -> list[str]:

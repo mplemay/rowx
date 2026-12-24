@@ -13,9 +13,9 @@ use rowx_postgres::exec::{self, Raw, ScriptRun, Shape};
 use rowx_postgres::pool::{PgManager, is_stale_plan, reset_batches};
 use rowx_postgres::{Row, Type};
 use rowx_py_core::exec::watch;
-use rowx_py_core::row::{self, BACKEND, Layout, nullable_mask};
+use rowx_py_core::row::{self, BACKEND, ColumnFlag, Layout, nullable_mask};
 
-use crate::codec::{self, PyParam};
+use crate::codec::{self, Choice, PyParam};
 use crate::errors::{PgError, interface_error, named_to_py_err, to_py_err};
 use crate::named::{RowShape, layout_named};
 
@@ -25,8 +25,9 @@ pub type Access = rowx_py_core::exec::Access<PgManager>;
 #[derive(Debug)]
 pub struct FetchArgs {
     pub sql: String,
-    // one flag byte per column: bit 0 is nullable, bit 1 reads an `interval` as `rowx_postgres.Interval`
-    pub mask: Option<Vec<u8>>,
+    // one per column: bit 0 is nullable, bit 1 reads an `interval` as `rowx_postgres.Interval`, and a `StrEnum`
+    // column carries its members
+    pub mask: Option<Vec<ColumnFlag>>,
     pub scalar: bool,
     pub limit_one: bool,
     pub arity: Option<usize>,
@@ -611,6 +612,12 @@ pub fn cell<'py>(
         ));
     };
     let ty = column.type_();
-    let as_span = layout.flags.get(index).is_some_and(|flag| flag & SPAN != 0);
-    codec::decode_with(py, ty, raw.0, as_span)
+    let choice = layout
+        .flags
+        .get(index)
+        .map_or_else(Choice::default, |flag| Choice {
+            as_span: flag.bits & SPAN != 0,
+            members: flag.members.as_deref(),
+        });
+    codec::decode_with(py, ty, raw.0, choice)
 }

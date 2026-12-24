@@ -20,7 +20,8 @@ def validate_rule(name: str) -> None:
 
 def resolve_levels(config: dict[str, str], actions: list[tuple[str, str]]) -> dict[str, str]:
     levels = {
-        rule: "warn" if rule in {"invalid-ignore-comment", "unused-ignore-comment"} else "error" for rule in RULES
+        rule: "warn" if rule in {"invalid-ignore-comment", "unused-ignore-comment", "source-shadow"} else "error"
+        for rule in RULES
     }
     selections = [("all", config["all"])] if "all" in config else []
     selections.extend((k, v) for k, v in config.items() if k != "all")

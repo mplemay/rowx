@@ -12,8 +12,9 @@ from typing import TYPE_CHECKING, Final, Protocol, override
 from rowx_core.backend import UnsupportedCapabilityError
 
 from rowx._backend import BackendMissing, UnsupportedSchemeError, backend_for
-from rowx.check.config import Config, ConfigError, database_url, load_config
+from rowx.check.config import Config, ConfigError, database_url, load_config, require_resolution_roots
 from rowx.check.embedded import embedded_for, in_memory_for, redact_owned
+from rowx.check.fix import apply_fixes
 from rowx.check.model import Diagnostic, Span
 from rowx.check.render import Report, render_json, render_text, strip_controls
 from rowx.check.rules import apply_levels, resolve_levels
@@ -28,6 +29,8 @@ if TYPE_CHECKING:
 
     from rowx_core.backend import EmbeddedService, ScratchBuild, ScratchService
 
+    from rowx.check.fix import Applied, FixResult
+
 EXIT_CLEAN: Final[int] = 0
 EXIT_DIAGNOSTICS: Final[int] = 1
 EXIT_FAILURE: Final[int] = 2
@@ -37,6 +40,12 @@ SCRATCH_HELP: Final[str] = (
     "The checker still never imports or executes your Python and never executes your checked queries, "
     "but it does execute the migration files, only in the database it created for the run, as the "
     "connecting role. Migration files are trusted code. The role needs CREATEDB."
+)
+
+
+FIX_HELP: Final[str] = (
+    "rewrite row type annotations in the checked files where describe proves a single answer, then check again. "
+    "SQL text, aliases and row classes are never edited."
 )
 
 
@@ -79,6 +88,7 @@ def _add_check(subparsers: _SubParsersAction[ArgumentParser]) -> None:
     check.add_argument("--disallow-unchecked", action="store_true", help="reject recognized query_unchecked calls")
     check.add_argument("--scratch", action="store_true", help=SCRATCH_HELP)
     check.add_argument("--no-drift-check", action="store_true")
+    check.add_argument("--fix", action="store_true", help=FIX_HELP)
     check.add_argument("-j", "--jobs", type=int, default=default_jobs(), metavar="N")
 
 
@@ -335,6 +345,7 @@ def _scratch_wanted(
 def _check(args: Namespace) -> tuple[RunResult, Path]:
     cwd = Path.cwd()
     config = load_config(cwd, args.config)
+    require_resolution_roots(config)
     args.levels = resolve_levels(config.rules, args.rule_actions or [])
     args.error_on_warning = config.error_on_warning and not args.exit_zero_on_warning
     config = replace(
@@ -436,21 +447,60 @@ def _main(argv: list[str] | None) -> int:
     if args.jobs < 1:
         parser.error("-j must be at least 1")
     try:
-        result, root = _check(args)
+        result, root = _checked(args)
+        if args.fix:
+            result, root = _fixed(result, root, args)
     except (ConfigError, CheckError, BackendMissing, UnsupportedSchemeError, UnsupportedCapabilityError) as error:
         print(f"error: {strip_controls(str(error))}", file=sys.stderr)  # ruff: ignore[print]
         return EXIT_FAILURE
     except KeyboardInterrupt:
         print("error: interrupted", file=sys.stderr)  # ruff: ignore[print]
         return EXIT_FAILURE
+    _print_result(result, root, args)
+    return _exit_code(result, error_on_warning=args.error_on_warning)
+
+
+# the run as it is reported: policies, rule levels and suppressions applied
+def _checked(args: Namespace) -> tuple[RunResult, Path]:
+    result, root = _check(args)
     _policies(result, root, require_checked=args.require_checked, disallow_unchecked=args.disallow_unchecked)
     result.reports = apply_levels(result.reports, args.levels)
     result.reports = apply_suppressions(result.reports, result.sources, args.levels)
     result.reports = apply_levels(result.reports, args.levels)
     result.statistics.by_rule.clear()
     result.statistics.by_rule.update(report.diagnostic.rule for report in result.reports)
-    _print_result(result, root, args)
-    return _exit_code(result, error_on_warning=args.error_on_warning)
+    return result, root
+
+
+# only visible diagnostics are fixed. A run that wrote something is checked again, so what is reported (and the
+# positions it is reported at) describes the files as they are now.
+def _fixed(result: RunResult, root: Path, args: Namespace) -> tuple[RunResult, Path]:
+    fixed = apply_fixes(result.reports, result.contents, root)
+    sys.stderr.write(_fix_summary(fixed, root))
+    return _checked(args) if fixed.files else (result, root)
+
+
+def _fix_summary(fixed: FixResult, root: Path) -> str:
+    def shown(path: Path) -> str:
+        return strip_controls((path.relative_to(root) if path.is_relative_to(root) else path).as_posix())
+
+    def quoted(text: str) -> str:
+        return strip_controls(" ".join(text.split()))
+
+    lines = [
+        f"fixed[{item.report.diagnostic.rule}]: {shown(item.report.diagnostic.path)}:"
+        f"{item.report.diagnostic.span.line}:{item.report.diagnostic.span.col}: "
+        f"`{quoted(item.old)}` -> `{quoted(item.new)}`"
+        for item in sorted(fixed.applied, key=_fix_order)
+    ]
+    lines.extend(f"not fixed: {shown(path)}: {reason}" for path, reason in fixed.skipped)
+    lines.append(f"fixed diagnostics: {len(fixed.applied)}, files changed: {fixed.files}")
+    return "\n".join(lines) + "\n"
+
+
+def _fix_order(item: Applied) -> tuple[str, int, int]:
+    diagnostic = item.report.diagnostic
+    return diagnostic.path.as_posix(), diagnostic.span.line, diagnostic.span.col
 
 
 def _exit_code(result: RunResult, *, error_on_warning: bool) -> int:
