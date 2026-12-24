@@ -83,6 +83,31 @@ NARROW_SOURCES: Final[dict[str, tuple[tuple[str, ColType], ...]]] = {
 }
 # their first two columns are both integers, so swapping the names keeps every statement valid
 SWAPPABLE: Final[tuple[str, ...]] = ("nums", "v_nums", "orders")
+# one numeric column each, that a set operation puts below expressions of its own
+NUMBER_BRANCHES: Final[tuple[str, ...]] = (
+    "SELECT count(*) AS x FROM users",
+    "SELECT count(*) + 1 AS x FROM nums",
+    "SELECT 1 AS x",
+    "SELECT NULL::integer AS x",
+    "SELECT id AS x FROM nums",
+    "SELECT id + 1 AS x FROM nums",
+    "SELECT n AS x FROM nums",
+    "SELECT n AS x FROM nums WHERE n IS NOT NULL",
+    "SELECT n + 1 AS x FROM nums WHERE n > 0",
+    "SELECT coalesce(n, 0) AS x FROM nums",
+    "SELECT sum(n) AS x FROM nums GROUP BY id",
+)
+SET_OPERATORS: Final[tuple[str, ...]] = ("UNION ALL", "UNION ALL", "UNION", "EXCEPT", "INTERSECT")
+OVER_NUMBERS: Final[tuple[str, ...]] = (
+    "x",
+    "x + 1",
+    "x::numeric * 2",
+    "coalesce(x, NULL)",
+    "coalesce(x, 0)",
+    "row_number() OVER ()",
+    "sum(x) OVER ()",
+    "generate_series(1, 2)",
+)
 JOIN_KINDS: Final[tuple[str, ...]] = ("INNER JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN")
 LATERAL_KINDS: Final[tuple[str, ...]] = ("INNER JOIN LATERAL", "LEFT JOIN LATERAL")
 WRAPS: Final[tuple[Wrap, ...]] = (
@@ -454,6 +479,22 @@ def _wrap_narrow(rng: random.Random, core: str, unfiltered: str, width: int) -> 
     ])
 
 
+# the plan prints the first branch's expression above a set operation, whatever node computes with it
+def _gen_over_set_op(rng: random.Random) -> str:
+    first, second, third = (rng.choice(NUMBER_BRANCHES) for _ in range(3))
+    source = f"{first} {rng.choice(SET_OPERATORS)} {second}"
+    if rng.random() < 0.3:
+        source = f"({source}) {rng.choice(SET_OPERATORS)} {third}"
+    joined = " CROSS JOIN generate_series(1, 2) k" if rng.random() < 0.2 else ""
+    if rng.random() < 0.25:
+        items = ", ".join(rng.sample(["x", "x + 1", "count(*)", "count(*) + 1", "sum(x)"], k=2))
+        return f"SELECT {items} FROM ({source}) s{joined} GROUP BY x"  # ruff: ignore[hardcoded-sql-expression]
+    items = ", ".join(rng.sample(OVER_NUMBERS, k=rng.randint(1, 3)))
+    distinct = "DISTINCT " if rng.random() < 0.2 else ""
+    tail = rng.choice(["", "", " ORDER BY 1 LIMIT 5"])
+    return f"SELECT {distinct}{items} FROM ({source}) s{joined}{tail}"  # ruff: ignore[hardcoded-sql-expression]
+
+
 def _gen_narrow_dml(rng: random.Random) -> str:
     table = rng.choice(["nums", "v_nums", "v_fired"])
     where = rng.choice(["n IS NOT NULL", "n > 0", "n = 1", "s IS NOT NULL", "true"])
@@ -468,6 +509,8 @@ def _gen_narrow_dml(rng: random.Random) -> str:
 
 
 def generate(rng: random.Random) -> Generated:
+    if rng.random() < 0.1:
+        return Generated(sql=_gen_over_set_op(rng))
     if rng.random() < 0.35:
         return Generated(sql=_gen_narrow_dml(rng) if rng.random() < 0.15 else _gen_narrow(rng))
     if rng.random() < 0.15:

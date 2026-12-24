@@ -216,7 +216,7 @@ fn leaf_not_null(node: &Value, position: usize, context: &Context) -> bool {
     let Some(column) = plain_column(expr, alias) else {
         return false;
     };
-    !context.marked.contains_key(expr)
+    !context.marked.contains(expr)
         && context.leaves.contains(&Origin {
             schema: schema.to_owned(),
             relation: relation.to_owned(),

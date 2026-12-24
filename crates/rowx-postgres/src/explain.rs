@@ -19,7 +19,34 @@ pub use narrow::{
 use setop::carries_set_operation;
 pub use setop::{NotNullLeaves, leaf_columns, proven_not_null};
 
-type Marked = HashMap<String, NullReason>;
+/// The printed expressions that prove nothing about their value.
+#[derive(Debug, Default)]
+struct Marked {
+    // null-extended below, with the reason
+    nulled: HashMap<String, NullReason>,
+    // carried up from a set operation, whose parents print the first branch's expression for every branch
+    carried: HashSet<String>,
+}
+
+impl Marked {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn mark(&mut self, expression: &str, reason: &NullReason) {
+        self.nulled
+            .entry(expression.to_owned())
+            .or_insert_with(|| reason.clone());
+    }
+
+    fn get(&self, expression: &str) -> Option<&NullReason> {
+        self.nulled.get(expression)
+    }
+
+    fn contains(&self, expression: &str) -> bool {
+        self.nulled.contains_key(expression) || self.carried.contains(expression)
+    }
+}
 
 /// The base column a top-level column was traced to by describe.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -129,9 +156,7 @@ fn str_key<'a>(node: &'a Value, key: &str) -> Option<&'a str> {
 fn mark_joins(node: &Value, inherited: Option<&NullReason>, marked: &mut Marked) {
     if let Some(reason) = inherited {
         for expr in outputs(node) {
-            marked
-                .entry(expr.to_owned())
-                .or_insert_with(|| reason.clone());
+            marked.mark(expr, reason);
         }
     }
 
@@ -142,9 +167,7 @@ fn mark_joins(node: &Value, inherited: Option<&NullReason>, marked: &mut Marked)
 
     if boundaries::has_multiple_grouping_sets(node) {
         for expr in outputs(node) {
-            marked
-                .entry(expr.to_owned())
-                .or_insert(NullReason::GroupingSets);
+            marked.mark(expr, &NullReason::GroupingSets);
         }
     }
 
@@ -161,15 +184,34 @@ fn mark_joins(node: &Value, inherited: Option<&NullReason>, marked: &mut Marked)
             {
                 continue;
             }
-            marked
-                .entry(expr.to_owned())
-                .or_insert_with(|| reason.clone());
+            marked.mark(expr, &reason);
         }
     }
 
     for child in children(node) {
         let null_extended = null_extends(join_type, child).then_some(&reason);
         mark_joins(child, null_extended.or(inherited), marked);
+    }
+}
+
+// Records what the nodes above a set operation print for its columns. A computed value is printed there in parentheses
+// of its own, `(count(*))`, so a `count(*)` that a node above computes itself stays trusted.
+fn mark_set_operations(node: &Value, marked: &mut Marked) {
+    let merges = matches!(
+        str_key(node, "Node Type"),
+        Some("Append" | "Merge Append" | "SetOp")
+    );
+    for child in children(node) {
+        if merges {
+            for expr in outputs(child) {
+                marked.carried.insert(format!("({expr})"));
+                let call = expr.contains('(') && !expr.starts_with('(');
+                if !call && !computed::is_constant(expr) {
+                    marked.carried.insert(expr.to_owned());
+                }
+            }
+        }
+        mark_set_operations(child, marked);
     }
 }
 

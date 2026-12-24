@@ -18,7 +18,8 @@ use super::computed::{
     strip_parens,
 };
 use super::{
-    Marked, Origin, any_node, carries_set_operation, children, is_plain_ident, mark_joins, str_key,
+    Marked, Origin, any_node, carries_set_operation, children, is_plain_ident, mark_joins,
+    mark_set_operations, str_key,
 };
 
 pub const COMPARISON_OPERATORS: [&str; 6] = ["=", "<>", "<", "<=", ">", ">="];
@@ -446,9 +447,10 @@ impl Arithmetic<'_> {
                 .and_then(|rest| rest.strip_prefix("::"))
                 .is_some_and(|ty| NUMERIC_TYPES.contains(&ty))
         {
-            return text
-                .get(1..close)
-                .is_some_and(|inner| self.computed(strip_parens(inner)));
+            return text.get(1..close).is_some_and(|inner| {
+                let bare = strip_parens(inner);
+                !is_marked(inner, bare, self.marked) && self.computed(bare)
+            });
         }
         self.numeric_column(text) || self.computed(text)
     }
@@ -512,6 +514,7 @@ pub fn prove(
     );
     let mut marked = Marked::new();
     mark_joins(node, None, &mut marked);
+    mark_set_operations(node, &mut marked);
     let mut aliases = Vec::new();
     collect_aliases(node, &mut aliases);
     let only = match aliases.as_slice() {
@@ -547,7 +550,7 @@ pub fn prove(
                     && str_key(scan, "Relation Name") == Some(origin.relation.as_str())
             });
         if let Some(slot) = proofs.filtered.get_mut(position) {
-            *slot = same && !marked.contains_key(*expr) && facts.contains(&qualified);
+            *slot = same && !marked.contains(expr) && facts.contains(&qualified);
         }
     }
     proofs

@@ -1,6 +1,6 @@
 use serde_json::Value;
 
-use super::{Marked, carries_set_operation, mark_joins, outputs};
+use super::{Marked, carries_set_operation, mark_joins, mark_set_operations, outputs};
 
 // functions the plan prints by bare name, so a user-defined function of the same name outside `pg_catalog` would be
 // indistinguishable from the built-in
@@ -161,9 +161,21 @@ fn is_over_clause(rest: &str) -> bool {
 }
 
 pub(super) fn is_marked(expression: &str, stripped: &str, marked: &Marked) -> bool {
-    marked.contains_key(expression)
-        || marked.contains_key(stripped)
-        || marked.contains_key(&format!("({stripped})"))
+    let nulled = |text: &str| marked.nulled.contains_key(text);
+    if nulled(expression) || nulled(stripped) || nulled(&format!("({stripped})")) {
+        return true;
+    }
+    // the parentheses tell a carried value from one computed here, so they come off one pair at a time
+    let mut text = expression.trim();
+    loop {
+        if marked.carried.contains(text) {
+            return true;
+        }
+        if !text.starts_with('(') || matching_close(text, 0) != text.len().checked_sub(1) {
+            return false;
+        }
+        text = text.get(1..text.len() - 1).unwrap_or_default().trim();
+    }
 }
 
 // Whether the printed expression is never NULL. `functions` is false when a user-defined function may shadow a
@@ -231,6 +243,7 @@ pub fn proven_computed(plan: &Value, column_count: usize, functions: bool) -> Ve
     }
     let mut marked = Marked::new();
     mark_joins(root, None, &mut marked);
+    mark_set_operations(root, &mut marked);
     (0..column_count)
         .map(|position| {
             columns
@@ -375,7 +388,7 @@ mod tests {
     #[test]
     fn a_marked_coalesce_argument_cannot_prove_the_coalesce() {
         let mut marked = Marked::new();
-        marked.insert(
+        marked.nulled.insert(
             "(count(*))".to_owned(),
             crate::describe::NullReason::Computed,
         );
