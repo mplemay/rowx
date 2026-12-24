@@ -84,6 +84,8 @@ pub struct Catalog {
     pub strict: HashSet<String>,
     // the arithmetic operators that only `pg_catalog` defines for numbers
     pub arithmetic: HashSet<String>,
+    // no user-defined function casts to a number
+    pub casts: bool,
     // no user-defined function shadows a whitelisted name
     pub functions: bool,
 }
@@ -440,7 +442,8 @@ impl Arithmetic<'_> {
         }
         // a cast of a computed number returns NULL only for NULL. A cast of a column is refused, because the
         // column behind the name may have any type, and some casts turn a value into NULL.
-        if text.starts_with('(')
+        if self.catalog.casts
+            && text.starts_with('(')
             && let Some(close) = matching_close(text, 0)
             && text
                 .get(close + 1..)
@@ -592,6 +595,7 @@ mod tests {
             .into(),
             strict: ["=", ">", "<"].map(str::to_owned).into(),
             arithmetic: ["+", "-", "*", "/", "%"].map(str::to_owned).into(),
+            casts: true,
             functions: true,
         }
     }

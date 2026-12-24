@@ -525,7 +525,8 @@ SELECT x.s, x.r, x.c, x.nn AND NOT EXISTS (SELECT 1 FROM x AS y WHERE y.oid OPER
 // depends on the `search_path`. A comparison is trusted only when all are strict. Arithmetic is not trusted when an
 // operator outside `pg_catalog` of that name can return a number (a number, a domain or a pseudo-type), because the
 // types of its operands cannot be told from their names, or when it can take only numbers, because it may then be the
-// operator of an operation inside another one, whose own type is not known.
+// operator of an operation inside another one, whose own type is not known. For the same reason the last column is
+// whether only `pg_catalog` has functions that cast to a number.
 const OPERATORS_SQL: &str = "\
 WITH n AS MATERIALIZED (SELECT t.oid FROM pg_catalog.pg_type t \
     WHERE t.typtype OPERATOR(pg_catalog.=) ANY (ARRAY['d', 'p']::pg_catalog.\"char\"[]) \
@@ -535,7 +536,10 @@ SELECT o.oprname::pg_catalog.text, pg_catalog.bool_and(p.proisstrict), \
         o.oprresult OPERATOR(pg_catalog.=) ANY (SELECT n.oid FROM n) \
         OR (o.oprright OPERATOR(pg_catalog.=) ANY (SELECT n.oid FROM n) \
             AND (o.oprleft OPERATOR(pg_catalog.=) 0::pg_catalog.oid \
-                OR o.oprleft OPERATOR(pg_catalog.=) ANY (SELECT n.oid FROM n))))) \
+                OR o.oprleft OPERATOR(pg_catalog.=) ANY (SELECT n.oid FROM n))))), \
+    NOT EXISTS (SELECT 1 FROM pg_catalog.pg_cast c JOIN pg_catalog.pg_proc f ON f.oid OPERATOR(pg_catalog.=) c.castfunc \
+        WHERE f.pronamespace OPERATOR(pg_catalog.<>) 'pg_catalog'::pg_catalog.regnamespace \
+        AND c.casttarget OPERATOR(pg_catalog.=) ANY (SELECT n.oid FROM n)) \
 FROM pg_catalog.pg_operator o JOIN pg_catalog.pg_proc p ON p.oid OPERATOR(pg_catalog.=) o.oprcode \
 WHERE o.oprname OPERATOR(pg_catalog.=) ANY($1::pg_catalog.text[]::pg_catalog.name[]) GROUP BY o.oprname";
 
@@ -588,6 +592,7 @@ async fn read_narrowing_catalog(
         if row.try_get(2)? && explain::ARITHMETIC_OPERATORS.contains(&name.as_str()) {
             catalog.arithmetic.insert(name);
         }
+        catalog.casts = row.try_get(3)?;
     }
     Ok(catalog)
 }
