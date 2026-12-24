@@ -1,6 +1,6 @@
 use serde_json::Value;
 
-use super::{Marked, carries_set_operation, mark_joins, outputs};
+use super::{Marked, carries_set_operation, mark_joins, mark_set_operations, outputs};
 
 // functions the plan prints by bare name, so a user-defined function of the same name outside `pg_catalog` would be
 // indistinguishable from the built-in
@@ -22,7 +22,7 @@ const RANKING: [&str; 5] = [
 ];
 
 // the index of the bracket that closes the one at `open`, skipping quoted strings and quoted identifiers
-fn matching_close(text: &str, open: usize) -> Option<usize> {
+pub(super) fn matching_close(text: &str, open: usize) -> Option<usize> {
     let bytes = text.as_bytes();
     let mut depth = 0usize;
     let mut index = open;
@@ -44,7 +44,7 @@ fn matching_close(text: &str, open: usize) -> Option<usize> {
 }
 
 // the index of the quote that ends the quoted run starting at `start`; a doubled quote is an escaped one
-fn skip_quoted(bytes: &[u8], start: usize) -> Option<usize> {
+pub(super) fn skip_quoted(bytes: &[u8], start: usize) -> Option<usize> {
     let quote = *bytes.get(start)?;
     let mut index = start + 1;
     while let Some(&byte) = bytes.get(index) {
@@ -61,7 +61,7 @@ fn skip_quoted(bytes: &[u8], start: usize) -> Option<usize> {
 }
 
 // removes outer parentheses only while the first one closes at the very end
-fn strip_parens(text: &str) -> &str {
+pub(super) fn strip_parens(text: &str) -> &str {
     let mut text = text.trim();
     while text.starts_with('(')
         && matching_close(text, 0).is_some_and(|close| close + 1 == text.len())
@@ -100,7 +100,7 @@ fn split_args(text: &str) -> Vec<&str> {
     parts
 }
 
-fn is_number(text: &str) -> bool {
+pub(super) fn is_number(text: &str) -> bool {
     let digits = |s: &str| -> usize { s.bytes().take_while(u8::is_ascii_digit).count() };
     let text = text.strip_prefix('-').unwrap_or(text);
     let mut rest = text;
@@ -121,7 +121,7 @@ fn is_number(text: &str) -> bool {
 }
 
 // `'text'`, optionally cast to a plain type name; `NULL::t` is neither, so it never matches
-fn is_string_constant(text: &str) -> bool {
+pub(super) fn is_string_constant(text: &str) -> bool {
     if !text.starts_with('\'') {
         return false;
     }
@@ -138,7 +138,7 @@ fn is_string_constant(text: &str) -> bool {
         })
 }
 
-fn is_constant(text: &str) -> bool {
+pub(super) fn is_constant(text: &str) -> bool {
     is_number(text) || is_string_constant(text) || matches!(text, "true" | "false")
 }
 
@@ -160,15 +160,27 @@ fn is_over_clause(rest: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-fn is_marked(expression: &str, stripped: &str, marked: &Marked) -> bool {
-    marked.contains_key(expression)
-        || marked.contains_key(stripped)
-        || marked.contains_key(&format!("({stripped})"))
+pub(super) fn is_marked(expression: &str, stripped: &str, marked: &Marked) -> bool {
+    let nulled = |text: &str| marked.nulled.contains_key(text);
+    if nulled(expression) || nulled(stripped) || nulled(&format!("({stripped})")) {
+        return true;
+    }
+    // the parentheses tell a carried value from one computed here, so they come off one pair at a time
+    let mut text = expression.trim();
+    loop {
+        if marked.carried.contains(text) {
+            return true;
+        }
+        if !text.starts_with('(') || matching_close(text, 0) != text.len().checked_sub(1) {
+            return false;
+        }
+        text = text.get(1..text.len() - 1).unwrap_or_default().trim();
+    }
 }
 
 // Whether the printed expression is never NULL. `functions` is false when a user-defined function may shadow a
 // whitelisted name.
-fn is_not_null(expression: &str, functions: bool, marked: &Marked) -> bool {
+pub(super) fn is_not_null(expression: &str, functions: bool, marked: &Marked) -> bool {
     let text = strip_parens(expression);
     // checked at every level, so an argument from the nullable side of an outer join cannot prove a COALESCE
     if is_marked(expression, text, marked) {
@@ -231,6 +243,7 @@ pub fn proven_computed(plan: &Value, column_count: usize, functions: bool) -> Ve
     }
     let mut marked = Marked::new();
     mark_joins(root, None, &mut marked);
+    mark_set_operations(root, &mut marked);
     (0..column_count)
         .map(|position| {
             columns
@@ -375,7 +388,7 @@ mod tests {
     #[test]
     fn a_marked_coalesce_argument_cannot_prove_the_coalesce() {
         let mut marked = Marked::new();
-        marked.insert(
+        marked.nulled.insert(
             "(count(*))".to_owned(),
             crate::describe::NullReason::Computed,
         );

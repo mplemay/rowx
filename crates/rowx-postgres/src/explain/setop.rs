@@ -156,6 +156,14 @@ fn not_null_at(node: &Value, position: usize, context: &Context) -> bool {
     };
     match node_type {
         "Append" | "Merge Append" => {
+            // a child pruned at executor startup is not in the plan, and other arguments bring it back
+            if node
+                .get("Subplans Removed")
+                .and_then(Value::as_u64)
+                .is_some_and(|removed| removed > 0)
+            {
+                return false;
+            }
             let mut any = false;
             for child in children(node) {
                 any = true;
@@ -208,7 +216,7 @@ fn leaf_not_null(node: &Value, position: usize, context: &Context) -> bool {
     let Some(column) = plain_column(expr, alias) else {
         return false;
     };
-    !context.marked.contains_key(expr)
+    !context.marked.contains(expr)
         && context.leaves.contains(&Origin {
             schema: schema.to_owned(),
             relation: relation.to_owned(),
@@ -265,6 +273,15 @@ mod tests {
     fn append_needs_every_branch() {
         let root = append(&[scan("a", "x", "Member"), scan("b", "y", "Member")]);
         assert!(proven(&root, &[("a", "x"), ("b", "y")]));
+        assert!(!proven(&root, &[("a", "x")]));
+    }
+
+    #[test]
+    fn pruned_append_is_nullable() {
+        let mut root = append(&[scan("a", "x", "Member")]);
+        root["Subplans Removed"] = json!(0);
+        assert!(proven(&root, &[("a", "x")]));
+        root["Subplans Removed"] = json!(1);
         assert!(!proven(&root, &[("a", "x")]));
     }
 

@@ -15,11 +15,34 @@ less precise than the database allows. A `correct` case is a hard-looking shape 
 | correct | `test_set_operation_not_null_is_inferred` | A set operation column is NOT NULL (`SetOperation`) when the plan proves that output position, through `UNION`, `UNION ALL`, `EXCEPT` and `INTERSECT`, nested or mixed. |
 | correct | `test_set_operation_stays_nullable_when_unproven` | A set operation column stays nullable when any branch is unproven: a nullable or `NOT VALID` column, a `NULL` or computed branch, a null-extended join side, or a position that only matches by name. |
 | limit | `test_recursive_cte_is_nullable` | Recursive CTE columns have no table origin, so they default to nullable. |
-| limit | `test_computed_column_is_nullable` | A computed column outside the whitelist (`upper(name)`, `id + 1`) is nullable (`Computed`), even when its inputs are NOT NULL. |
-| correct | `test_computed_not_null_is_inferred` | Constants, `count(...)`, the ranking window functions, `merge_action()` and a `COALESCE` with a proven argument are NOT NULL (`ComputedExpr`). |
-| correct | `test_computed_stays_nullable_when_unproven` | `NULL::t`, `count(*) FILTER`, other aggregates, arithmetic over a proven value and a constant on the null-extended side of an outer join stay nullable. |
+| limit | `test_computed_column_is_nullable` | A function call outside the whitelist (`upper(name)`, `abs(id)`) is nullable (`Computed`), even when its inputs are NOT NULL. |
+| correct | `test_computed_not_null_is_inferred` | Constants, `count(...)`, the ranking window functions, `merge_action()`, a `COALESCE` with a proven argument and `+ - * / %` over proven built-in numbers are NOT NULL (`ComputedExpr`). |
+| correct | `test_computed_stays_nullable_when_unproven` | `NULL::t`, `count(*) FILTER`, other aggregates, arithmetic over an unproven value and a constant on the null-extended side of an outer join stay nullable. |
 | correct | `test_shadowed_function_stays_nullable` | A user-defined `count` or `row_number` outside `pg_catalog` disables the function items for that describe call. Constants and `COALESCE` over them are unaffected. |
 | correct | `test_bang_narrows_computed_column` | `"col!"` forces NOT NULL on a computed column (`OverrideBang`). |
+
+Scan conditions and arithmetic are proven from the plan, and these are the places where that proof stops. Each is
+pinned by a test in `packages/rowx-postgres/src/rowx_postgres/__tests__/integration/describe/test_narrow.py`.
+
+- A column is NOT NULL (`ScanFilterNotNull`) when the scan that reads it has a top-level `AND` condition
+  `x IS NOT NULL`, or `=`, `<>`, `<`, `<=`, `>`, `>=` between `x` and a constant or parameter. `OR`, `NOT`, `IN`,
+  `LIKE`, a comparison with another column or a function call, and a condition that needs a cast on `x` (a
+  `varchar` column compared with a value) prove nothing.
+- A join condition proves nothing.
+- Nothing is proven through `UNION`, `INTERSECT`, `EXCEPT`, a partitioned or inherited parent, a materialized CTE,
+  a subquery the planner keeps separate, a set-returning function in the select list, grouping sets,
+  `FOR UPDATE` or a statement that writes.
+- A table with row level security proves nothing this way, because its policies appear in the plan.
+- The planner removes a condition that a partial index already implies, so such a column is nullable when the
+  checking database uses that index.
+- A comparison is not trusted when any operator of the same name in the database is not strict. Arithmetic is not
+  trusted when an operator of the same name outside `pg_catalog` can return a number.
+- An arithmetic operand is a column, a numeric constant, `count(...)` or another such operation. A column that
+  needs a cast (`id + 1.5` for an integer `id`) is not proven.
+- A column is an operand through its `NOT NULL` constraint only when every number, date, `money`, `inet`, `pg_lsn`
+  and domain column of its table is `NOT NULL` too: the plan may print a name from a column alias list, so the name
+  alone does not say which column it is. A condition such as `x IS NOT NULL` proves `x` whatever its name.
+- No arithmetic is proven in a statement that reads a partition or an inheritance child directly.
 
 ## Checker limits
 

@@ -232,7 +232,7 @@ fn column_is_clean<'a>(
         return false;
     };
     // step 3: the ordinary walk did not mark it
-    if ctx.marked.contains_key(*entry) {
+    if ctx.marked.contains(entry) {
         return false;
     }
     // step 4 happens at the relation scan this reference resolves to

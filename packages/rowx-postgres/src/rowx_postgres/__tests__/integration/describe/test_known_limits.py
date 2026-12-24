@@ -100,18 +100,20 @@ def test_recursive_cte_is_nullable(schema: str) -> None:
     assert verdicts(schema, sql) == [(True, "Computed")]
 
 
-# limit: a computed column outside the whitelist stays nullable, even when its inputs are NOT NULL
+# limit: a function call outside the whitelist stays nullable, even when its inputs are NOT NULL
 def test_computed_column_is_nullable(schema: str) -> None:
-    assert verdicts(schema, "SELECT upper(name), id + 1 FROM users") == [(True, "Computed")] * 2
+    assert verdicts(schema, "SELECT upper(name), abs(id) FROM users") == [(True, "Computed")] * 2
 
 
-# correct: constants, count, ranking window functions, merge_action and a COALESCE over a proven argument are NOT NULL
+# correct: constants, count, ranking window functions, merge_action, a COALESCE over a proven argument and arithmetic
+# over proven numbers are NOT NULL
 @pytest.mark.parametrize(
     "sql",
     [
         "SELECT 1, 1.5, 'x'::text, true",
         "SELECT count(*) FROM (SELECT 1 UNION SELECT NULL::int) s",
         "SELECT count(*), count(email) FROM users",
+        "SELECT id + 1, count(*) + 1 FROM users GROUP BY id",
         "SELECT count(*) OVER () FROM users",
         "SELECT row_number() OVER (), rank() OVER (ORDER BY id), dense_rank() OVER (ORDER BY id) FROM users",
         "SELECT percent_rank() OVER (ORDER BY id), cume_dist() OVER (ORDER BY id) FROM users",
@@ -134,7 +136,7 @@ def test_computed_not_null_is_inferred(schema: str, sql: str) -> None:
         "SELECT sum(id) FROM users",
         "SELECT COALESCE(email, NULL::text) FROM users",
         "SELECT COALESCE(email, name) FROM users",
-        "SELECT count(*) + 1 FROM users",
+        "SELECT sum(id) + 1 FROM users",
         "SELECT 1 UNION SELECT NULL::int",
         "SELECT 1 UNION ALL SELECT NULL::int",
         "SELECT COALESCE(c.n, NULL::bigint) FROM users u LEFT JOIN (SELECT count(*) AS n FROM posts) c ON u.id = 0",
