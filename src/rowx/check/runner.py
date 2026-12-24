@@ -719,6 +719,7 @@ def _file_sites(  # ruff: ignore[too-many-arguments, too-many-positional-argumen
         resolution = resolve_row_type(graph, call, roots, row_backend, row_dsn)
         if resolution.diagnostic is not None:
             reports.append(Report(diagnostic=resolution.diagnostic, help=resolution.help))
+        reports.extend(Report(diagnostic=warning) for warning in resolution.warnings)
         if call.template is None:
             continue
         try:
@@ -751,7 +752,7 @@ def _collect(  # ruff: ignore[too-many-arguments, too-many-positional-arguments]
     boundary: Path | None = None,
     contents: dict[Path, bytes] | None = None,
 ) -> tuple[list[_Site], list[Report], dict[Path, str], CheckerBackend | None]:
-    graph = ModuleGraph(boundary)
+    graph = ModuleGraph(boundary, config.resolution_roots)
     sites: list[_Site] = []
     reports: list[Report] = []
     sources: dict[Path, str] = {}

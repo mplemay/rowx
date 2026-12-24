@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Final, Protocol, override
 from rowx_core.backend import UnsupportedCapabilityError
 
 from rowx._backend import BackendMissing, UnsupportedSchemeError, backend_for
-from rowx.check.config import Config, ConfigError, database_url, load_config
+from rowx.check.config import Config, ConfigError, database_url, load_config, require_resolution_roots
 from rowx.check.embedded import embedded_for, in_memory_for, redact_owned
 from rowx.check.fix import apply_fixes
 from rowx.check.model import Diagnostic, Span
@@ -345,6 +345,7 @@ def _scratch_wanted(
 def _check(args: Namespace) -> tuple[RunResult, Path]:
     cwd = Path.cwd()
     config = load_config(cwd, args.config)
+    require_resolution_roots(config)
     args.levels = resolve_levels(config.rules, args.rule_actions or [])
     args.error_on_warning = config.error_on_warning and not args.exit_zero_on_warning
     config = replace(

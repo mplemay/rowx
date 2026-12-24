@@ -1,5 +1,6 @@
 import ast
 import builtins
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from io import BytesIO
 from pathlib import Path
@@ -8,6 +9,7 @@ from tokenize import detect_encoding
 from typing import TYPE_CHECKING, Final, Literal
 
 from rowx._backend import backend_for
+from rowx.check.config import canonical_root
 from rowx.check.model import Diagnostic, QueryCall, Rule, Span
 from rowx.check.walk import literal_prefix
 
@@ -20,6 +22,8 @@ if TYPE_CHECKING:
 
 MAX_HOPS: Final[int] = 16
 INIT_FILE: Final[str] = "__init__.py"
+# what a resolution root may hold for a module that is never read
+UNREAD_SUFFIXES: Final[tuple[str, ...]] = (".pyi", ".pyc", ".so", ".*.so", ".pyd", ".*.pyd")
 TYPING_MODULES: Final[frozenset[str]] = frozenset({"typing", "typing_extensions"})
 BUILTIN_NAMES: Final[frozenset[str]] = frozenset(dir(builtins))
 LEAVES: Final[dict[str, str]] = {
@@ -192,6 +196,7 @@ class Resolution:
     row_type: RowType | None = None
     diagnostic: Diagnostic | None = None
     help: str | None = None
+    warnings: tuple[Diagnostic, ...] = ()
 
 
 @dataclass(slots=True, frozen=True)
@@ -206,6 +211,8 @@ class _Binding:
     node: ast.stmt | ast.expr | None = None
     site: Span | None = None
     tc: bool = field(default=False, compare=False)
+    # where an `import` or `from` statement is, which is not part of the binding's identity
+    at: Span | None = field(default=None, compare=False)
 
 
 @dataclass(slots=True)
@@ -220,6 +227,9 @@ class _Module:
     all_names: frozenset[str] | None = None
     # `from __future__ import annotations`, which keeps every annotation as its source text
     postponed: bool = False
+    # set for a module of a resolution root: the root, and the dotted name it was found by
+    root: Path | None = None
+    parts: tuple[str, ...] = ()
 
     def span(self, node: ast.stmt | ast.expr) -> Span:
         end_line = node.end_lineno or node.lineno
@@ -456,6 +466,19 @@ def _unresolved(message: str, *, help_: str | None = None) -> RejectError:
     return RejectError("unresolved-row-type", message, help_=help_)
 
 
+# a source in a resolution root that can't be used; it also says which import led to it
+class _RootError(RejectError):
+    def __init__(self, message: str, *, help_: str | None = None, notes: tuple[str, ...] = ()) -> None:
+        super().__init__("unresolved-row-type", message, help_=help_, notes=notes)
+
+    def imported_by(self, module: _Module, at: Span | None) -> _RootError:
+        # only the import nearest the failure is named
+        if at is None or self.notes:
+            return self
+        note = f"imported by the statement defined at {module.path.as_posix()}:{at.line}:{at.col}"
+        return _RootError(self.message, help_=self.help, notes=(note,))
+
+
 def _external_reject(
     qualname: str, *, in_field: bool = False, known_roots: frozenset[str] = KNOWN_ROOTS
 ) -> RejectError:
@@ -505,19 +528,20 @@ def _literal_names(value: ast.expr) -> frozenset[str] | None:
 
 
 def _collect_import(module: _Module, stmt: ast.Import | ast.ImportFrom, *, tc: bool) -> None:
+    at = module.span(stmt)
     if isinstance(stmt, ast.Import):
         for alias in stmt.names:
             if alias.asname is not None:
-                module.bind(alias.asname, _Binding("import", module=alias.name, tc=tc))
+                module.bind(alias.asname, _Binding("import", module=alias.name, tc=tc, at=at))
             else:
                 root = alias.name.split(".")[0]
-                module.bind(root, _Binding("import", module=root, tc=tc))
+                module.bind(root, _Binding("import", module=root, tc=tc, at=at))
         return
     for alias in stmt.names:
         if alias.name == "*":
             module.stars.append((stmt.level, stmt.module))
         else:
-            binding = _Binding("from", module=stmt.module or "", level=stmt.level, name=alias.name, tc=tc)
+            binding = _Binding("from", module=stmt.module or "", level=stmt.level, name=alias.name, tc=tc, at=at)
             module.bind(alias.asname or alias.name, binding)
 
 
@@ -711,11 +735,52 @@ def roots_for(config: Config, path: Path) -> tuple[Path, ...]:
     return tuple(dict.fromkeys(roots))
 
 
+def _sources(directory: Path, name: str) -> tuple[Path, ...]:
+    # a broken symlink is still a candidate, so that it is reported and not skipped
+    candidates = (directory / f"{name}.py", directory / name / INIT_FILE)
+    return tuple(path for path in candidates if path.is_file() or path.is_symlink())
+
+
+def _unread(directory: Path, name: str) -> Path | None:
+    if (package := directory / name).is_dir():
+        return package
+    return next((path for suffix in UNREAD_SUFFIXES for path in sorted(directory.glob(name + suffix))), None)
+
+
+def _unsupported_source(dotted: str, path: Path) -> _RootError:
+    msg = f"`{dotted}` has no `.py` source that can be read at {path.as_posix()}"
+    help_ = "namespace packages, stubs, bytecode and extension modules aren't read from a resolution root"
+    return _RootError(msg, help_=help_)
+
+
+def _missing_source(dotted: str, root: Path) -> _RootError:
+    return _RootError(f"`{dotted}` has no source file under the resolution root {root.as_posix()}")
+
+
+@dataclass(slots=True, frozen=True)
+class _Shadow:
+    name: str
+    selected: Path
+    hidden: tuple[Path, ...]
+
+
+# `rowx check` has already refused an unusable root; a snapshot may lack one, and then its imports don't resolve
+def _usable_roots(roots: tuple[Path, ...]) -> Iterable[Path]:
+    for root in roots:
+        with suppress(OSError, ValueError):
+            yield canonical_root(root)
+
+
 # user code is parsed, never imported or executed, and `sys.path` is never read
 class ModuleGraph:
-    def __init__(self, boundary: Path | None = None) -> None:
+    def __init__(self, boundary: Path | None = None, resolution_roots: tuple[Path, ...] = ()) -> None:
         self._modules: dict[Path, _Module | None] = {}
         self._boundary = boundary
+        # canonical directories; a boundary keeps a run inside its snapshot, resolution roots included
+        self._extra = tuple(
+            root for root in _usable_roots(resolution_roots) if boundary is None or root.is_relative_to(boundary)
+        )
+        self._extra_modules: dict[tuple[Path, tuple[str, ...]], _Module] = {}
 
     def load(self, path: Path) -> _Module | None:
         resolved = path.resolve()
@@ -742,11 +807,99 @@ class ModuleGraph:
             return self._namespace(target.resolve())
         return None
 
+    # the project's roots come first and behave as they always have; a resolution root is only asked for a top-level
+    # name that no project root has, and the first one with that name supplies everything under it
     def find_absolute(self, dotted: str, roots: tuple[Path, ...]) -> _Module | None:
         parts = dotted.split(".")
         if parts[0] in KNOWN_ROOTS:
             return None
-        return next((found for root in roots if (found := self.find_in(root, parts)) is not None), None)
+        found = next((found for root in roots if (found := self.find_in(root, parts)) is not None), None)
+        if found is not None or not self._extra or self._project_source(parts[0], roots) is not None:
+            return found
+        if (owner := next((root for root in self._extra if _sources(root, parts[0])), None)) is None:
+            for root in self._extra:
+                if (path := _unread(root, parts[0])) is not None:
+                    raise _unsupported_source(parts[0], path)
+            return None
+        if (module := self._find_extra(owner, tuple(parts))) is None:
+            raise _missing_source(dotted, owner)
+        return module
+
+    # `from .x import y` in a module of a resolution root stays inside its top-level package and its root
+    def find_relative(self, module: _Module, root: Path, level: int, dotted: str | None) -> _Module:
+        package = module.parts if module.directory is not None else module.parts[:-1]
+        if level > len(package):
+            msg = f"a relative import goes beyond the top-level package `{module.parts[0]}`"
+            raise _RootError(msg)
+        parts = (*package[: len(package) - level + 1], *filter(None, (dotted or "").split(".")))
+        if (found := self._find_extra(root, parts)) is None:
+            raise _missing_source(".".join(parts), root)
+        return found
+
+    def find_child(self, package: _Module, name: str) -> _Module | None:
+        if package.root is not None:
+            return self._find_extra(package.root, (*package.parts, name))
+        return None if package.directory is None else self.find_in(package.directory, [name])
+
+    # None when there is nothing at all for the last part; anything that is there but can't be used is an error
+    def _find_extra(self, root: Path, parts: tuple[str, ...]) -> _Module | None:
+        if (cached := self._extra_modules.get((root, parts))) is not None:
+            return cached
+        dotted = ".".join(parts)
+        directory = root
+        if len(parts) > 1:
+            # Python runs every parent package first, so each one must be as usable as the module itself
+            if (package := self._find_extra(root, parts[:-1])) is None:
+                raise _missing_source(".".join(parts[:-1]), root)
+            if package.directory is None:
+                raise _missing_source(dotted, root)
+            directory = package.directory
+        candidates = _sources(directory, parts[-1])
+        if len(candidates) > 1:
+            listed = " and ".join(path.as_posix() for path in candidates)
+            msg = f"`{dotted}` is ambiguous: {listed} both exist"
+            raise _RootError(msg)
+        if not candidates:
+            if (unread := _unread(directory, parts[-1])) is not None:
+                raise _unsupported_source(dotted, unread)
+            return None
+        (source,) = candidates
+        canonical = source.resolve()
+        if not canonical.is_relative_to(root):
+            msg = f"`{dotted}` is a symlink that leaves the resolution root: {source.as_posix()}"
+            raise _RootError(msg)
+        package_directory = directory / parts[-1] if source.name == INIT_FILE else None
+        if (module := _parse(canonical, directory=package_directory)) is None:
+            msg = f"`{dotted}` can't be read or parsed: {source.as_posix()}"
+            raise _RootError(msg)
+        module.root, module.parts = root, parts
+        self._extra_modules[root, parts] = module
+        return module
+
+    def _project_source(self, name: str, roots: tuple[Path, ...]) -> Path | None:
+        for root in roots:
+            directory = root / name
+            if self._boundary is not None and not directory.resolve().is_relative_to(self._boundary):
+                continue
+            if found := _sources(root, name):
+                return found[0]
+            if directory.is_dir():
+                return directory
+        return None
+
+    def shadow(self, name: str, roots: tuple[Path, ...]) -> _Shadow | None:
+        if not self._extra or name in KNOWN_ROOTS:
+            return None
+        found = [path for root in self._extra for path in _sources(root, name)]
+        if (project := self._project_source(name, roots)) is not None:
+            found.insert(0, project)
+        unique: dict[Path, Path] = {}
+        for path in found:
+            unique.setdefault(path.resolve(), path)
+        if len(unique) < 2:  # ruff: ignore[magic-value-comparison]
+            return None
+        selected, *hidden = unique.values()
+        return _Shadow(name, selected, tuple(hidden))
 
 
 def _union(left: _Node, right: _Node) -> _Node:
@@ -864,6 +1017,7 @@ class _Resolver:
         self._free: set[tuple[Path, str]] = set()
         self._paths: dict[tuple[ClassKey, ClassKey], tuple[_Rebind, ...]] = {}
         self._mros: dict[ClassKey, list[_Class]] = {}
+        self.shadows: dict[str, _Shadow] = {}
 
     def _selected(self) -> CheckerBackend | None:
         if self._backend is not None:
@@ -886,7 +1040,14 @@ class _Resolver:
         if level == 0:
             if dotted is not None and dotted.partition(".")[0] in self._known_roots():
                 return None
-            return None if dotted is None else self._graph.find_absolute(dotted, self._roots)
+            if dotted is None:
+                return None
+            name = dotted.partition(".")[0]
+            if (shadow := self._graph.shadow(name, self._roots)) is not None:
+                self.shadows[name] = shadow
+            return self._graph.find_absolute(dotted, self._roots)
+        if module.root is not None:
+            return self._graph.find_relative(module, module.root, level, dotted)
         parts = [] if dotted is None else dotted.split(".")
         base = module.directory or module.path.parent
         for _ in range(level - 1):
@@ -979,7 +1140,7 @@ class _Resolver:
     ) -> _Value:
         match binding.kind:
             case "import":
-                return self._module_value(binding.module, module)
+                return self._module_value(binding, module)
             case "from":
                 return self._from_value(module, binding, chain)
             case "alias":
@@ -1024,25 +1185,39 @@ class _Resolver:
         msg = f"`{func.qualname}(...)` needs a literal class name"
         raise _unresolved(msg)
 
-    def _module_value(self, dotted: str, module: _Module) -> _Value:
-        found = self._find(module, 0, dotted)
-        return _ModuleRef(found) if found is not None else _External(dotted)
+    def _module_value(self, binding: _Binding, module: _Module) -> _Value:
+        try:
+            found = self._find(module, 0, binding.module)
+        except _RootError as error:
+            raise error.imported_by(module, binding.at) from None
+        return _ModuleRef(found) if found is not None else _External(binding.module)
 
     def _from_value(self, module: _Module, binding: _Binding, chain: tuple[tuple[Path, str], ...]) -> _Value:
-        target = self._find(module, binding.level, binding.module)
+        try:
+            target = self._find(module, binding.level, binding.module)
+        except _RootError as error:
+            raise error.imported_by(module, binding.at) from None
         if target is None:
             if binding.level:
                 msg = f"the relative import of `{binding.name}` doesn't resolve to a project module"
                 raise _unresolved(msg)
             return _External(f"{binding.module}.{binding.name}")
-        if binding.name in target.bindings or binding.name in self._exports(target, frozenset()):
+        # `from . import x` in a package's own `__init__.py` binds the submodule, which is not a cycle. Only modules of
+        # resolution roots take this path, so that project diagnostics are unchanged
+        itself = module.root is not None and target is module and module.bindings.get(binding.name) == [binding]
+        if not itself and (binding.name in target.bindings or binding.name in self._exports(target, frozenset())):
             return self._lookup(target, binding.name, chain, allow_builtin=False)
-        return self._submodule(target, binding.name)
+        try:
+            return self._submodule(target, binding.name)
+        except _RootError as error:
+            raise error.imported_by(module, binding.at) from None
 
     def _submodule(self, module: _Module, name: str) -> _ModuleRef:
-        if module.directory is not None and (found := self._graph.find_in(module.directory, [name])) is not None:
+        if module.directory is not None and (found := self._graph.find_child(module, name)) is not None:
             return _ModuleRef(found)
-        msg = f"`{name}` isn't defined in a project module"
+        msg = (
+            f"`{name}` isn't defined in {'a project module' if module.root is None else f'`{module.path.as_posix()}`'}"
+        )
         raise _unresolved(msg)
 
     def _resolve_ref(self, expr: ast.expr, module: _Module, chain: tuple[tuple[Path, str], ...]) -> _Value:
@@ -2489,7 +2664,7 @@ def resolve_row_type(
 ) -> Resolution:
     resolver = _Resolver(graph, roots, backend, dsn)
     try:
-        return Resolution(row_type=resolver.resolve(call))
+        row_type = resolver.resolve(call)
     except RejectError as reject:
         notes = ()
         if (alias := resolver.alias) is not None:
@@ -2501,4 +2676,21 @@ def resolve_row_type(
             span=call.row_type_span or call.span,
             notes=(*notes, *reject.notes),
         )
-        return Resolution(diagnostic=diagnostic, help=reject.help)
+        return Resolution(diagnostic=diagnostic, help=reject.help, warnings=_shadow_warnings(resolver, call))
+    return Resolution(row_type=row_type, warnings=_shadow_warnings(resolver, call))
+
+
+def _shadow_warnings(resolver: _Resolver, call: QueryCall) -> tuple[Diagnostic, ...]:
+    return tuple(
+        Diagnostic(
+            rule="source-shadow",
+            message=f"`{shadow.name}` is in more than one source root, and the first one wins",
+            path=call.path,
+            span=call.row_type_span or call.span,
+            notes=(
+                f"selected source defined at {shadow.selected.as_posix()}",
+                *(f"shadowed source defined at {path.as_posix()}" for path in shadow.hidden),
+            ),
+        )
+        for _, shadow in sorted(resolver.shadows.items())
+    )
