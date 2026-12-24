@@ -69,9 +69,17 @@ impl Taint {
     }
 }
 
+/// What a pipelined statement takes from its connection.
+pub(crate) struct SharedParts<'a> {
+    pub client: Arc<Client>,
+    pub cache: &'a mut StmtCache<Statement>,
+    pub taint: Arc<Taint>,
+}
+
 #[derive(Debug)]
 pub struct Connection {
-    client: Option<Client>,
+    // shared so that a pipelined statement can await its response without holding the connection
+    client: Option<Arc<Client>>,
     task: Option<JoinHandle<()>>,
     broken: Arc<AtomicBool>,
     taint: Arc<Taint>,
@@ -132,7 +140,7 @@ impl Connection {
             }
         });
         Ok(Self {
-            client: Some(client),
+            client: Some(Arc::new(client)),
             task: Some(task),
             broken,
             taint,
@@ -191,6 +199,20 @@ impl Connection {
             return Err(Error::Drift(drift));
         }
         Ok(client)
+    }
+
+    /// `parts` for a pipelined statement: the client is a handle of its own, and the taint can be
+    /// read after the response without the connection.
+    ///
+    /// # Errors
+    /// As `parts`.
+    pub(crate) fn shared_parts(&mut self) -> Result<SharedParts<'_>, Error> {
+        self.client()?;
+        Ok(SharedParts {
+            client: self.client.clone().ok_or(CoreError::Closed)?,
+            cache: &mut self.cache,
+            taint: Arc::clone(&self.taint),
+        })
     }
 
     /// Passes `result` through, unless the session drifted while the operation ran. The rows of the
@@ -287,6 +309,33 @@ pub fn begin_sql(
         sql.push_str(" DEFERRABLE");
     }
     Ok(sql)
+}
+
+// the first keyword of `sql`, in upper case
+fn first_keyword(sql: &str) -> String {
+    first_code(sql)
+        .unwrap_or_default()
+        .chars()
+        .take_while(char::is_ascii_alphabetic)
+        .collect::<String>()
+        .to_ascii_uppercase()
+}
+
+/// Whether `sql` is a `COPY`, which only exists as a statement of its own.
+#[must_use]
+pub fn is_copy(sql: &str) -> bool {
+    first_keyword(sql) == "COPY"
+}
+
+/// Whether `sql` may change the session that the statements after it are read and run in.
+///
+/// A `set_config` call anywhere counts, also inside a literal: the cost is only a wait.
+#[must_use]
+pub fn changes_session(sql: &str) -> bool {
+    matches!(
+        first_keyword(sql).as_str(),
+        "SET" | "RESET" | "DISCARD" | "DEALLOCATE"
+    ) || sql.to_ascii_lowercase().contains("set_config")
 }
 
 #[must_use]

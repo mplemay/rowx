@@ -5,6 +5,7 @@ from rowx_core._connection import BaseConnection  # ruff: ignore[import-private-
 from rowx_postgres._compiler import COMPILER
 from rowx_postgres._core import Connection as ConnectionImpl, RowShape, connect as connect_impl
 from rowx_postgres._options import ConnectOptions
+from rowx_postgres._pipeline import Pipeline
 from rowx_postgres._shape import native_shape
 from rowx_postgres._transaction import Transaction
 
@@ -22,6 +23,9 @@ class Connection(BaseConnection[ConnectionImpl, RowShape]):
 
     async def reset(self) -> None:
         await self._impl.reset(RESET_QUERY)
+
+    def pipeline(self) -> Pipeline:
+        return Pipeline(self)
 
     def transaction(
         self,

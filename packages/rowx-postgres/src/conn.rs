@@ -15,6 +15,7 @@ use rowx_postgres::conn::{
 };
 use rowx_postgres::dsn::ConnectOptions;
 use rowx_postgres::error::Error;
+use rowx_postgres::pipeline::{Pipeline as PgPipeline, Teardown};
 use rowx_postgres::pool::{Pool as PgPool, Pooled};
 use rowx_py_core::row::ColumnFlag;
 use tokio::runtime::Handle;
@@ -23,6 +24,7 @@ use tokio::sync::Mutex;
 use crate::errors::{PgError, interface_error, to_py_err};
 use crate::exec::{self, Access, Depth, FetchArgs};
 use crate::named::RowShape;
+use crate::pipeline::Pipeline;
 use crate::stream::{RowStream, StreamArgs};
 use rowx_py_core::exec::settle;
 use rowx_py_core::runtime;
@@ -35,6 +37,8 @@ pub struct Connection {
     // the checkout of a pooled connection, until it is released or detached
     pooled: StdMutex<Option<Pooled>>,
     reset_done: Option<Arc<AtomicBool>>,
+    // the last pipeline opened here, which a release or a settle has to shut down
+    pipeline: StdMutex<Option<Teardown>>,
     init_pending: AtomicBool,
     #[pyo3(get)]
     statement_cache_size: usize,
@@ -55,6 +59,7 @@ impl Connection {
             access: Access::default(),
             pooled: StdMutex::new(None),
             reset_done: None,
+            pipeline: StdMutex::new(None),
             init_pending: AtomicBool::new(false),
             statement_cache_size,
         }
@@ -82,6 +87,7 @@ impl Connection {
             access,
             pooled: StdMutex::new(Some(pooled)),
             reset_done: Some(reset_done),
+            pipeline: StdMutex::new(None),
             init_pending: AtomicBool::new(init_pending),
             statement_cache_size,
         })
@@ -104,7 +110,20 @@ impl Connection {
             flag.store(true, Ordering::Release);
         }
         self.cancel.state.renew_lease();
+        self.teardown_pipeline();
         Ok(pooled)
+    }
+
+    // an open pipeline holds the claim until it ends, which the release would wait for in vain
+    fn teardown_pipeline(&self) {
+        let pipeline = self
+            .pipeline
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(pipeline) = pipeline {
+            pipeline.run();
+        }
     }
 }
 
@@ -279,6 +298,33 @@ impl Connection {
         exec::end_transaction(py, &self.cancel, &self.access, commit)
     }
 
+    /// Claims the connection for a pipeline; `None` while a cancelled operation is still settling.
+    #[pyo3(name = "_pipeline")]
+    fn pipeline(&self, py: Python<'_>) -> PyResult<Option<Pipeline>> {
+        let claim = self
+            .access
+            .claim(&self.cancel.state)
+            .map_err(|e| to_py_err(py, &e.into()))?;
+        Ok(claim.map(|claim| {
+            let pipeline = PgPipeline::open(self.cancel.clone(), claim);
+            *self
+                .pipeline
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some(pipeline.teardown_handle());
+            Pipeline::new(pipeline, self.cancel.clone(), self.access.clone())
+        }))
+    }
+
+    #[pyo3(name = "_wait_settled")]
+    fn wait_settled<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let state = Arc::clone(&self.cancel.state);
+        future_into_py(py, async move {
+            state.wait_settled().await.map_err(PgError::from)?;
+            Ok(())
+        })
+    }
+
     #[getter]
     fn closed(&self) -> bool {
         self.cancel.state.is_closed()
@@ -294,6 +340,7 @@ impl Connection {
     /// Cancels and settles whatever still runs on the connection, so a reset hook can use it.
     #[pyo3(name = "_settle")]
     fn settle<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        self.teardown_pipeline();
         let cancel = self.cancel.clone();
         future_into_py(py, async move {
             settle(&cancel.state, &cancel.backend)

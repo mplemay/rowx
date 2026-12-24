@@ -8,6 +8,7 @@ use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -580,4 +581,160 @@ fn converse(
     }
     drain(&mut stream);
     Ok(())
+}
+
+/// A server that one test drives message by message, so it decides when anything is answered.
+/// A test that waits for a message the client is holding back fails on the read timeout.
+#[allow(dead_code, reason = "only pipeline.rs drives a session by hand")]
+#[derive(Debug)]
+pub struct Scripted {
+    port: u16,
+    listener: TcpListener,
+}
+
+/// The one session of a `Scripted` server.
+#[allow(dead_code, reason = "only pipeline.rs drives a session by hand")]
+#[derive(Debug)]
+pub struct Session {
+    stream: TcpStream,
+    cancels: Receiver<()>,
+}
+
+#[allow(dead_code, reason = "only pipeline.rs drives a session by hand")]
+impl Scripted {
+    /// # Errors
+    /// When the socket cannot be bound.
+    pub fn bind() -> io::Result<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        Ok(Self {
+            port: listener.local_addr()?.port(),
+            listener,
+        })
+    }
+
+    #[must_use]
+    pub const fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// Opens the session of the client that connects next; every later connection is taken to be a
+    /// `CancelRequest`.
+    ///
+    /// # Errors
+    /// When the client does not start up.
+    pub fn accept(self) -> io::Result<Session> {
+        let (mut stream, _) = self.listener.accept()?;
+        stream.set_read_timeout(Some(WAIT))?;
+        let mut plain = Stream::Plain(stream.try_clone()?);
+        read_untyped(&mut plain)?;
+        stream.write_all(&auth_request(Auth::Ok)?)?;
+        stream.write_all(&session_start()?)?;
+        let (seen, cancels) = mpsc::channel();
+        let listener = self.listener;
+        thread::spawn(move || {
+            for cancel in listener.incoming() {
+                let Ok(cancel) = cancel else { return };
+                let mut cancel = Stream::Plain(cancel);
+                if !matches!(read_untyped(&mut cancel), Ok(Some((CANCEL_REQUEST, _))))
+                    || seen.send(()).is_err()
+                {
+                    return;
+                }
+                drain(&mut cancel);
+            }
+        });
+        Ok(Session { stream, cancels })
+    }
+}
+
+#[allow(dead_code, reason = "only pipeline.rs drives a session by hand")]
+impl Session {
+    // the next message as its type byte and body
+    fn read(&mut self) -> io::Result<(u8, Vec<u8>)> {
+        let mut head = [0_u8; 5];
+        self.stream.read_exact(&mut head)?;
+        let len = u32::from_be_bytes([head[1], head[2], head[3], head[4]]);
+        let len = usize::try_from(len.saturating_sub(4)).map_err(|_| io::ErrorKind::InvalidData)?;
+        let mut body = vec![0_u8; len];
+        self.stream.read_exact(&mut body)?;
+        Ok((head[0], body))
+    }
+
+    /// Reads up to the next `Sync` and returns the message types before it.
+    ///
+    /// # Errors
+    /// When none arrives in time.
+    pub fn request(&mut self) -> io::Result<String> {
+        let mut kinds = String::new();
+        loop {
+            match self.read()? {
+                (b'S', _) => return Ok(kinds),
+                (kind, _) => kinds.push(char::from(kind)),
+            }
+        }
+    }
+
+    /// Answers a prepare of a statement with neither parameters nor columns.
+    ///
+    /// # Errors
+    /// When the client is gone.
+    pub fn prepared(&mut self) -> io::Result<()> {
+        let mut out = message(b'1', &[])?;
+        out.extend(message(b't', &0_u16.to_be_bytes())?);
+        out.extend(message(b'n', &[])?);
+        out.extend(message(b'Z', b"I")?);
+        self.stream.write_all(&out)
+    }
+
+    /// Answers an execution that affected `rows` rows.
+    ///
+    /// # Errors
+    /// When the client is gone.
+    pub fn completed(&mut self, rows: u32) -> io::Result<()> {
+        let mut out = message(b'2', &[])?;
+        out.extend(message(b'C', format!("UPDATE {rows}\0").as_bytes())?);
+        out.extend(message(b'Z', b"I")?);
+        self.stream.write_all(&out)
+    }
+
+    /// Answers an execution with a server error.
+    ///
+    /// # Errors
+    /// When the client is gone.
+    pub fn failed(&mut self, sqlstate: &str) -> io::Result<()> {
+        let mut out = message(b'2', &[])?;
+        out.extend(message(
+            b'E',
+            format!("SERROR\0C{sqlstate}\0Mscripted\0\0").as_bytes(),
+        )?);
+        out.extend(message(b'Z', b"I")?);
+        self.stream.write_all(&out)
+    }
+
+    /// Waits for one `CancelRequest`.
+    ///
+    /// # Errors
+    /// When none arrives in time.
+    pub fn cancel_requested(&self) -> io::Result<()> {
+        self.cancels
+            .recv_timeout(WAIT)
+            .map_err(|_| io::ErrorKind::TimedOut.into())
+    }
+
+    /// Refuses every later `CancelRequest`, so that sending one fails.
+    ///
+    /// # Errors
+    /// When the server's address is not known.
+    pub fn refuse_cancels(&self) -> io::Result<()> {
+        let address = self.stream.local_addr()?;
+        // a connection that sends nothing ends the thread that listens
+        while TcpStream::connect(address).is_ok() {}
+        Ok(())
+    }
+
+    /// Whether a `CancelRequest` has arrived that no `cancel_requested` took.
+    #[must_use]
+    pub fn has_cancel(&self) -> bool {
+        self.cancels.try_recv().is_ok()
+    }
 }

@@ -144,7 +144,25 @@ class RowStream:
     @property
     def rows_affected(self) -> int | None: ...
 
+class Pipeline:
+    async def _fetch(
+        self,
+        sql: str,
+        params: list[object],
+        mask: Sequence[ColumnFlag] | None,
+        scalar: bool,
+        limit_one: bool,
+        arity: int | None,
+        shape: RowShape | None,
+    ) -> list[object]: ...
+    async def _execute(self, sql: str, params: list[object]) -> int: ...
+    # resolves to whether any statement failed or was cancelled
+    async def finish(self) -> bool: ...
+    def abort(self) -> None: ...
+
 class Connection:
+    def _pipeline(self) -> Pipeline | None: ...
+    async def _wait_settled(self) -> None: ...
     async def _fetch(
         self,
         sql: str,

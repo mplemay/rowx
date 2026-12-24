@@ -10,6 +10,7 @@ pub mod explain;
 pub mod libpq_env;
 pub mod migrate;
 pub mod pgpass;
+pub mod pipeline;
 pub mod pool;
 pub mod redact;
 pub mod stmt_cache;
