@@ -14,5 +14,5 @@ pub use plan::{
     AppliedMigration, PlanError, PlanOptions, RevertTarget, RunPlan, plan_revert, plan_run,
     plan_skip,
 };
-pub use source::{SourceError, resolve};
+pub use source::{SourceError, resolve, resolve_files};
 pub use status::{MigrationInfo, MigrationStatus, migration_info};

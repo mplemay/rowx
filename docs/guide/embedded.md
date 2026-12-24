@@ -188,8 +188,8 @@ DATABASE_URL=embedded:// rowx check
   once, and the other workers boot from a snapshot of it. A run never starts more instances than it has distinct
   statements.
 - A directory URL (`embedded:///abs/path`) is checked as it is: its instance starts once, the drift gate runs against it
-  (pending migrations are an error, `--no-drift-check` skips it), and every query is described on it with one worker,
-  whatever `--jobs` says. `--scratch` with a directory is a usage error.
+  (pending migrations are an error, `--no-drift-check` skips it), and every checked query is described on it with one
+  worker, whatever `--jobs` says. `--scratch` with a directory is a usage error.
 - `rowx check-compat` accepts `embedded://` as well: each revision's schema is built in memory, with one instance per
   worker (`--jobs`), and no server warning is printed. A directory URL is refused (exit 2), because both schemas are
   built from the migrations.
