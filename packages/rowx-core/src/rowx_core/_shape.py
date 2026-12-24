@@ -1,6 +1,6 @@
 from typing import TYPE_CHECKING, cast
 
-from rowx_core._rowplan import ShapeSpec
+from rowx_core._rowplan import ShapeSpec, column_flag
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -18,7 +18,10 @@ def native_shape[N](spec: ShapeSpec | N | None, native: Callable[[], Callable[..
         spec.form,
         spec.matching,
         spec.type_name,
-        [(item.key, item.names, item.required, int(item.nullable) | item.flags) for item in spec.fields],
+        [
+            (item.key, item.names, item.required, column_flag(item.nullable, item.flags, item.members))
+            for item in spec.fields
+        ],
         validate=spec.validate,
     )
     spec.native[row_shape] = built

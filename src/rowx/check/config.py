@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING, Final
 if TYPE_CHECKING:
     from pathlib import Path
 
-
 PYPROJECT: Final[str] = "pyproject.toml"
 DEFAULT_INCLUDE: Final[tuple[str, ...]] = (".",)
 DEFAULT_DATABASE_URL_ENV: Final[str] = "DATABASE_URL"
@@ -33,6 +32,7 @@ KEYS: Final[tuple[str, ...]] = (
     "terminal",
     "respect-ignore-files",
     "force-exclude",
+    "resolution_roots",
 )
 MIGRATE_KEYS: Final[tuple[str, ...]] = (
     "dir",
@@ -81,6 +81,9 @@ class Config:
     error_on_warning: bool = True
     respect_ignore_files: bool = True
     force_exclude: bool = False
+    # searched for imported row types after the project's own roots. Only the shape is checked on load, because commands
+    # that never resolve a row, or that read a snapshot, must not fail for a directory that isn't there
+    resolution_roots: tuple[Path, ...] = ()
 
     @property
     def all_excludes(self) -> tuple[str, ...]:
@@ -164,7 +167,41 @@ def _load(path: Path) -> Config:
         error_on_warning=_terminal(path, table.get("terminal", {})),
         respect_ignore_files=_bool_default(path, table, "respect-ignore-files", default=True),
         force_exclude=_bool_default(path, table, "force-exclude", default=False),
+        resolution_roots=_resolution_roots(path, table),
     )
+
+
+def _resolution_roots(path: Path, table: dict[str, object]) -> tuple[Path, ...]:
+    entries = _strings(path, table, "resolution_roots", ())
+    if not all(entries):
+        msg = f"{path}: resolution_roots entries must be non-empty strings"
+        raise ConfigError(msg)
+    return tuple(path.parent / entry for entry in entries)
+
+
+# raises OSError or ValueError for anything but a directory that can be read
+def canonical_root(root: Path) -> Path:
+    resolved = root.resolve(strict=True)
+    # listing it is what proves it is a directory that can be read
+    with os.scandir(resolved):
+        pass
+    return resolved
+
+
+def require_resolution_roots(config: Config) -> None:
+    found: list[Path] = []
+    for root in config.resolution_roots:
+        try:
+            resolved = canonical_root(root)
+        except (OSError, ValueError) as error:
+            reason = error.strerror if isinstance(error, OSError) else str(error)
+            msg = f"{config.source}: resolution_roots entry {root.as_posix()!r} is not a readable directory: {reason}"
+            raise ConfigError(msg) from None
+        # `samefile` also catches two spellings of one directory on a case-insensitive filesystem
+        if any(prior.samefile(resolved) for prior in found):
+            msg = f"{config.source}: resolution_roots lists the directory {resolved.as_posix()!r} more than once"
+            raise ConfigError(msg)
+        found.append(resolved)
 
 
 def database_url(config: Config, url: str | None) -> str:

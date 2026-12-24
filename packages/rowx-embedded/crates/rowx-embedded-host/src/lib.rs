@@ -1,3 +1,4 @@
+pub mod cache;
 pub mod classify;
 pub mod engine;
 pub mod error;

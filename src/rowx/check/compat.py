@@ -3,7 +3,7 @@ import os
 import subprocess  # ruff: ignore[suspicious-subprocess-import]
 import sys
 from contextlib import AsyncExitStack, ExitStack, asynccontextmanager
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from pathlib import Path
 from tempfile import TemporaryDirectory, TemporaryFile
 from typing import TYPE_CHECKING, Final, Protocol, runtime_checkable
@@ -151,6 +151,13 @@ def _load_snapshot(sha: str, root: Path) -> Snapshot:
     return Snapshot(sha=sha, root=root, config=config, files=files)
 
 
+# compat applies no rule levels, and the other rules that warn by default (the ignore-comment ones) never reach it,
+# because it applies no suppressions; a warning about source roots says nothing about compatibility either
+def _compared(result: RunResult) -> RunResult:
+    result.reports = [report for report in result.reports if report.diagnostic.rule != "source-shadow"]
+    return result
+
+
 def _complete(result: RunResult, *, own: bool) -> bool:
     if own and any(not report.wider_nullability for report in result.reports):
         return False
@@ -175,13 +182,7 @@ def _site_complete(site: SiteCoverage, *, own: bool) -> bool:
 def _show(result: RunResult, snapshot: Snapshot) -> None:
     from rowx.check.cli import _coverage  # ruff: ignore[import-outside-top-level]
 
-    reports = []
-    for report in result.reports:
-        if report.wider_nullability:
-            continue
-        diagnostic = report.diagnostic
-        notes = tuple(note.replace(str(snapshot.root) + "/", "") for note in diagnostic.notes)
-        reports.append(replace(report, diagnostic=replace(diagnostic, notes=notes)))
+    reports = [report for report in result.reports if not report.wider_nullability]
     sys.stdout.write(render_text(reports, result.sources, snapshot.root))
     sys.stdout.write(_coverage(result, snapshot.root))
 
@@ -252,7 +253,7 @@ async def _run(base: Snapshot, head: Snapshot, target: Target) -> int:
                 Hooks(scratch=_prebuilt(built)),
                 boundary=snapshot.root,
             )
-            own.append(result)
+            own.append(_compared(result))
             _show(result, snapshot)
         if not all(_complete(result, own=True) for result in own):
             sys.stdout.write("incomplete: own-schema checks did not establish complete coverage\n")
@@ -272,7 +273,7 @@ async def _run(base: Snapshot, head: Snapshot, target: Target) -> int:
                 Hooks(scratch=_prebuilt(built)),
                 boundary=snapshot.root,
             )
-            _show(result, snapshot)
+            _show(_compared(result), snapshot)
             incompatible |= any(not report.wider_nullability for report in result.reports)
             incomplete |= not _complete(result, own=False)
         if incomplete:

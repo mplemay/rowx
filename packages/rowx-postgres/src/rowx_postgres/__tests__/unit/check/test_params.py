@@ -1,4 +1,5 @@
 import ast
+from functools import partial
 from textwrap import dedent
 from typing import TYPE_CHECKING, Final
 
@@ -18,8 +19,11 @@ from rowx_postgres._backend import load
 
 from rowx.__tests__.sourcegen import seeded
 from rowx.check.params import ParamInference, ParamType
+from rowx.check.resolve import ModuleGraph, newtype_base
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from rowx_core.backend import CheckerBackend
 
 PG_RULES: Final[CheckerBackend] = load().checker()
@@ -560,3 +564,64 @@ def test_cube_and_annotated_dict_have_evident_types() -> None:
 
 def test_a_dict_literal_or_call_is_not_evident() -> None:
     assert infer("""q(t"{ {'k': None} } {dict(k=None)} { {k: 1 for k in 'ab'} }")""") == [None, None, None]
+
+
+IDS: Final[str] = """\
+from decimal import Decimal
+from ipaddress import IPv4Address
+from typing import NewType
+UserId = NewType("UserId", int)
+OrderId = NewType("OrderId", UserId)
+Amount = NewType("Amount", Decimal)
+Alias = int
+Aliased = NewType("Aliased", Alias)
+Address = NewType("Address", IPv4Address)
+Tags = NewType("Tags", list[str])
+"""
+
+
+@pytest.mark.parametrize(
+    ("annotation", "expected"),
+    [
+        ("UserId", "int"),
+        ("ids.OrderId", "int"),
+        ("Amount | None", "Decimal"),
+        ("list[UserId]", "list[int]"),
+        ("Aliased", "int"),
+        ("Address", "IPv4Address"),
+        ("Tags", None),
+        ("Local", None),
+    ],
+)
+def test_a_newtype_parameter_is_inferred_as_its_base(tmp_path: Path, annotation: str, expected: str | None) -> None:
+    (tmp_path / "ids.py").write_text(IDS)
+    source = (
+        "import ids\n"
+        "from ids import Address, Aliased, Amount, Tags, UserId\n"
+        "def run(value: " + annotation + ") -> None:\n"
+        '    q(t"{value}")\n'
+    )
+    path = tmp_path / "main.py"
+    path.write_text(source)
+    tree = ast.parse(source)
+    inference = ParamInference(tree, PG_RULES, newtype_base=partial(newtype_base, ModuleGraph(), path, (tmp_path,)))
+    [template] = [node for node in ast.walk(tree) if isinstance(node, ast.TemplateStr)]
+    assert [show(found) for found in inference.interpolations(template)] == [expected]
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        ('    q(t"{UserId(1)}")\n', "int"),
+        ('    value = UserId(1)\n    q(t"{value}")\n', "int"),
+        ('    UserId = str\n    q(t"{UserId(1)}")\n', None),
+    ],
+)
+def test_a_newtype_call_is_inferred_unless_its_name_is_rebound(tmp_path: Path, body: str, expected: str | None) -> None:
+    source = "from typing import NewType\nUserId = NewType('UserId', int)\ndef run() -> None:\n" + body
+    path = tmp_path / "main.py"
+    path.write_text(source)
+    tree = ast.parse(source)
+    inference = ParamInference(tree, PG_RULES, newtype_base=partial(newtype_base, ModuleGraph(), path, (tmp_path,)))
+    [template] = [node for node in ast.walk(tree) if isinstance(node, ast.TemplateStr)]
+    assert [show(found) for found in inference.interpolations(template)] == [expected]

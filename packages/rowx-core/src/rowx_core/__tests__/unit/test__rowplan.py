@@ -1310,3 +1310,63 @@ def test_a_generic_alias_chain_is_followed_to_the_depth_limit_and_no_further() -
     assert row_plan(namespace[f"A{MAX_ALIAS_DEPTH - 1}"][int]).arity == 2  # ty: ignore[not-subscriptable]
     with pytest.raises(InterfaceError, match=f"alias chain deeper than {MAX_ALIAS_DEPTH}"):
         row_plan(namespace[f"A{MAX_ALIAS_DEPTH}"][int])  # ty: ignore[not-subscriptable]
+
+
+def test_a_newtype_has_the_plan_of_its_base(evaluate: Evaluate) -> None:
+    source = (
+        "from typing import NewType\nN = NewType('N', int)\nM = NewType('M', Interval)\nT = tuple[N | None, list[M]]"
+    )
+    assert row_plan(evaluate(source)) == row_plan(evaluate("T = tuple[int | None, list[Interval]]"))
+
+
+def test_a_newtype_keeps_the_flags_of_a_value_class(evaluate: Evaluate) -> None:
+    source = "from typing import NewType\nM = NewType('M', Interval)\nT = list[M]"
+    assert row_plan(evaluate(source)).class_flags == (2,)
+
+
+def test_a_newtype_over_an_unsupported_type_is_named(evaluate: Evaluate) -> None:
+    source = "from typing import NewType\nTags = NewType('Tags', list[int])\nT = Tags"
+    with pytest.raises(InterfaceError, match=re.escape("`NewType` `Tags` is over `list[int]`")):
+        row_plan(evaluate(source))
+
+
+ENUM_PRELUDE: Final[str] = (
+    "from enum import StrEnum, auto\nclass Mood(StrEnum):\n    HAPPY = 'happy'\n    SAD = auto()\n"
+)
+
+
+def test_a_str_enum_column_carries_its_name_and_members(evaluate: Evaluate) -> None:
+    plan = row_plan(evaluate(ENUM_PRELUDE + "T = tuple[Mood, int, list[Mood | None] | None]"))
+    lookup = {"happy": "happy", "sad": "sad"}
+    assert plan.flags == [(0, "Mood", lookup), 0, (1, "Mood", lookup)]
+
+
+def test_a_str_enum_field_carries_its_members(evaluate: Evaluate) -> None:
+    source = ENUM_PRELUDE + "@dataclass\nclass T:\n    a: Mood | None\n    b: int"
+    first, second = row_plan(evaluate(source)).fields
+    assert first.members is not None
+    assert (first.members[0], sorted(first.members[1])) == ("Mood", ["happy", "sad"])
+    assert second.members is None
+
+
+@pytest.mark.parametrize(
+    ("body", "message"),
+    [
+        ("class E(StrEnum): pass", "`E` has no members"),
+        ("class E(Enum):\n    A = 'a'", "`E` is an `Enum` that isn't a `StrEnum`"),
+        (
+            "class E(StrEnum):\n    A = 'a'\n    @classmethod\n    def _missing_(cls, v): ...",
+            "`E` overrides `_missing_`",
+        ),
+        (
+            (
+                "class E(StrEnum):\n    def __new__(cls, v):\n        m = str.__new__(cls, v)\n        m._value_ = v\n"
+                "        return m\n    A = 'a'"
+            ),
+            "`E` overrides `__new__`",
+        ),
+    ],
+)
+def test_an_unsupported_enum_is_named(evaluate: Evaluate, body: str, message: str) -> None:
+    with pytest.raises(InterfaceError, match=re.escape(message)):
+        row_plan(evaluate(f"from enum import Enum, StrEnum\n{body}\nT = E"))

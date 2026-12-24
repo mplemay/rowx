@@ -134,3 +134,9 @@ def test_detach_forgets_the_pool() -> None:
     asyncio.run(conn.close())
     assert pool.released == []
     assert native.closed
+
+
+def test_a_script_goes_to_the_native_connection() -> None:
+    conn = make(native := FakeNative())
+    assert asyncio.run(conn._execute_script("a; b")) == [FakeNative.EXECUTE_RESULT]
+    assert native.calls == [("execute_script", ("a; b",))]

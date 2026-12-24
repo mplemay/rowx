@@ -14,6 +14,7 @@ use rowx_postgres::error::Error;
 use rowx_postgres::exec::{self as pg, Batch};
 use rowx_postgres::pool::{Pool as PgPool, Pooled};
 use rowx_postgres::{Row, Type};
+use rowx_py_core::row::ColumnFlag;
 use tokio::sync::{Notify, mpsc};
 
 use crate::codec::{self, PyParam};
@@ -30,7 +31,7 @@ type Msg = Result<Batch, Error>;
 pub struct StreamArgs {
     pub sql: String,
     // per-column flags, see `FetchArgs`
-    pub mask: Option<Vec<u8>>,
+    pub mask: Option<Vec<ColumnFlag>>,
     pub scalar: bool,
     pub arity: Option<usize>,
     pub batch_size: usize,

@@ -5,8 +5,9 @@ use futures_util::{FutureExt, TryStreamExt, pin_mut};
 pub use rowx_core::row_shape::Shape;
 use rowx_core::row_shape::{Mapping, check_nulls, check_shape, column_mask};
 use tokio_postgres::types::{FromSql, IsNull, ToSql, Type, to_sql_checked};
-use tokio_postgres::{Client, Column, Row, RowStream, Statement};
+use tokio_postgres::{Client, Column, Row, RowStream, SimpleQueryMessage, Statement};
 
+use crate::conn::is_blank;
 use crate::describe;
 use crate::error::Error;
 use crate::stmt_cache::StmtCache;
@@ -514,4 +515,79 @@ async fn execute_once(
     let (stmt, _) = prepare(client, cache, sql).await?;
     let params = encode.encode(stmt.params())?;
     Ok(client.execute_raw(&stmt, &params).await?)
+}
+
+// what tokio-postgres says for a message a simple query has no place for, which is how it meets a COPY
+// to or from the client; the kind of the error is private and its text fixed
+const UNEXPECTED_MESSAGE: &str = "unexpected message from server";
+// the server's answer to a query that arrives while it waits for COPY data
+const PROTOCOL_VIOLATION: &str = "08P01";
+
+/// How a script ended.
+#[derive(Debug)]
+pub struct ScriptRun {
+    pub result: Result<Vec<u64>, Error>,
+    /// The client and the server no longer agree on where the conversation is, so the connection must
+    /// be abandoned.
+    pub desynced: bool,
+}
+
+/// Runs every statement of `sql` in one simple `Query` and returns the count each one reported.
+///
+/// Rows are discarded. The server runs the statements as one implicit transaction unless the text
+/// itself holds transaction control, and stops at the first error. A `COPY` to or from the client is an
+/// error. `COPY ... TO STDOUT` is reported after the script ran to its end; `COPY ... FROM STDIN` leaves
+/// the run desynced.
+pub async fn execute_script(client: &Client, sql: &str) -> ScriptRun {
+    let synced = |result| ScriptRun {
+        result,
+        desynced: false,
+    };
+    // the server answers a blank script as it does one statement that changed nothing
+    if is_blank(sql) {
+        return synced(Ok(Vec::new()));
+    }
+    let stream = match client.simple_query_raw(sql).await {
+        Ok(stream) => stream,
+        Err(err) => return synced(Err(err.into())),
+    };
+    pin_mut!(stream);
+    let mut counts = Vec::new();
+    loop {
+        match stream.try_next().await {
+            Ok(Some(SimpleQueryMessage::CommandComplete(count))) => counts.push(count),
+            Ok(Some(_)) => {}
+            Ok(None) => return synced(Ok(counts)),
+            Err(err) if err.to_string() == UNEXPECTED_MESSAGE => break,
+            Err(err) => return synced(Err(err.into())),
+        }
+    }
+    // A server in copy-in mode waits for data for ever. A second query makes it give up: it answers the
+    // script with a protocol violation and swallows the query. A server that is sending copy data
+    // queues the query and carries on with the script.
+    let probe = client.simple_query_raw("").await;
+    loop {
+        match stream.try_next().await {
+            Ok(Some(_)) => {}
+            Ok(None) => break,
+            // the rest of the copy, one message at a time
+            Err(err) if err.to_string() == UNEXPECTED_MESSAGE => {}
+            Err(err) => {
+                let err = Error::from(err);
+                let desynced = !matches!(&err, Error::Db { sqlstate, .. } if &**sqlstate != PROTOCOL_VIOLATION);
+                return ScriptRun {
+                    result: Err(if desynced { copy_from_client() } else { err }),
+                    desynced,
+                };
+            }
+        }
+    }
+    drop(probe);
+    synced(Err(Error::Interface(
+        "a script cannot COPY to the client; its statements still ran".to_owned(),
+    )))
+}
+
+fn copy_from_client() -> Error {
+    Error::Interface("a script cannot COPY from the client; the connection was closed".to_owned())
 }
