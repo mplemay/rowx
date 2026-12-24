@@ -434,8 +434,11 @@ async fn supervise(cancel: Cancel, claim: Claim, sender: Arc<watch::Sender<Scope
         // no new statement can arrive once ended, so a request can only reach abandoned ones
         if scope.running > 0 && (scope.stage == Stage::Torn || (ended && scope.waited == 0)) {
             cancel.state.mark_maybe_in_txn();
-            // a failed request is fine: the next round tries again
-            let _ = cancel.backend.send_cancel().await;
+            // a request that was not acknowledged can still arrive, and would cancel whatever runs then, so the
+            // connection must not return to service. The next round tries again, to stop what still runs
+            if cancel.backend.send_cancel().await.is_err() {
+                cancel.state.mark_broken();
+            }
             let _ = tokio::time::timeout(RECANCEL_EVERY, changes.changed()).await;
         } else {
             tokio::select! {

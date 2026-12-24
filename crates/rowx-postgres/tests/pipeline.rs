@@ -2,6 +2,7 @@
 pub mod common;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use common::TestResult;
 use common::fake_server::{Scripted, Session};
@@ -246,6 +247,23 @@ async fn a_torn_down_pipeline_cancels_what_runs_and_accepts_nothing() -> TestRes
     assert!(execute(&pipeline, "late").is_err());
     pipeline.finish().await;
     assert_eq!(cancel.state.phase(), Phase::Idle);
+    Ok(())
+}
+
+// the request may still be on its way, and would cancel whatever the connection runs next
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancel_that_fails_breaks_the_connection() -> TestResult {
+    let (mut server, cancel, pipeline) = open().await?;
+    let abandoned = execute(&pipeline, "slow")?;
+    sent(&mut server)?;
+    server.refuse_cancels()?;
+    drop(abandoned);
+    let finished = tokio::spawn(pipeline.finish());
+    tokio::time::timeout(Duration::from_secs(20), cancel.state.wait_unclaimed()).await?;
+    assert_eq!(cancel.state.phase(), Phase::Broken);
+    server.failed("57014")?;
+    assert!(finished.await?);
+    assert_eq!(cancel.state.claim().err(), Some(CoreError::Broken));
     Ok(())
 }
 

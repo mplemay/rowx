@@ -721,6 +721,17 @@ impl Session {
             .map_err(|_| io::ErrorKind::TimedOut.into())
     }
 
+    /// Refuses every later `CancelRequest`, so that sending one fails.
+    ///
+    /// # Errors
+    /// When the server's address is not known.
+    pub fn refuse_cancels(&self) -> io::Result<()> {
+        let address = self.stream.local_addr()?;
+        // a connection that sends nothing ends the thread that listens
+        while TcpStream::connect(address).is_ok() {}
+        Ok(())
+    }
+
     /// Whether a `CancelRequest` has arrived that no `cancel_requested` took.
     #[must_use]
     pub fn has_cancel(&self) -> bool {
