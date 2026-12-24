@@ -22,7 +22,7 @@ DEFAULT_MAX_LIFETIME: Final[float] = 1800.0
 DEFAULT_PING_AFTER: Final[float] = 30.0
 
 
-def validate(  # ruff: ignore[too-many-arguments]
+def validate(  # ruff: ignore[too-many-parameters]
     *,
     min_size: int,
     max_size: int,
@@ -62,12 +62,12 @@ class PoolMethods[C](Protocol):
 
 # The connection method a pooled stream calls once it has a connection
 class StreamOpener[S](Protocol):
-    def _stream(  # ruff: ignore[too-many-arguments, too-many-positional-arguments]
+    def _stream(  # ruff: ignore[too-many-parameters, too-many-positional-parameters]
         self,
         sql: str,
         params: list[object],
         mask: Sequence[ColumnFlag] | None,
-        scalar: bool,  # ruff: ignore[boolean-type-hint-positional-argument]
+        scalar: bool,  # ruff: ignore[boolean-annotated-positional-parameter]
         arity: int | None,
         batch_size: int,
         shape: ShapeSpec | S | None,
@@ -208,25 +208,25 @@ class NativePool[N: PooledNative, S](Protocol):
     def terminate(self) -> None: ...
     def expire_connections(self) -> None: ...
     async def acquire(self, limit: float | None = None) -> N: ...
-    async def release(self, conn: N, reset_done: bool = False) -> None: ...  # ruff: ignore[boolean-type-hint-positional-argument, boolean-default-value-positional-argument]
+    async def release(self, conn: N, reset_done: bool = False) -> None: ...  # ruff: ignore[boolean-annotated-positional-parameter, boolean-positional-parameter-default]
     def _release_nowait(self, conn: N) -> None: ...
     async def discard(self, conn: N) -> None: ...
-    async def _fetch(  # ruff: ignore[too-many-arguments, too-many-positional-arguments]
+    async def _fetch(  # ruff: ignore[too-many-parameters, too-many-positional-parameters]
         self,
         sql: str,
         params: list[object],
         mask: Sequence[ColumnFlag] | None,
-        scalar: bool,  # ruff: ignore[boolean-type-hint-positional-argument]
-        limit_one: bool,  # ruff: ignore[boolean-type-hint-positional-argument]
+        scalar: bool,  # ruff: ignore[boolean-annotated-positional-parameter]
+        limit_one: bool,  # ruff: ignore[boolean-annotated-positional-parameter]
         arity: int | None,
         shape: S | None,
     ) -> list[object]: ...
-    def _stream(  # ruff: ignore[too-many-arguments, too-many-positional-arguments]
+    def _stream(  # ruff: ignore[too-many-parameters, too-many-positional-parameters]
         self,
         sql: str,
         params: list[object],
         mask: Sequence[ColumnFlag] | None,
-        scalar: bool,  # ruff: ignore[boolean-type-hint-positional-argument]
+        scalar: bool,  # ruff: ignore[boolean-annotated-positional-parameter]
         arity: int | None,
         batch_size: int,
         shape: S | None,
@@ -256,7 +256,7 @@ class NativePool[N: PooledNative, S](Protocol):
 # `limit` seconds), and `_via_python` sends every query through a checked-out connection (as hooks do) rather than
 # straight to the native pool.
 class BasePool[C: BaseConnection[Any, Any], N: PooledNative, S, P: NativePool[Any, Any], O]:
-    def __init__(  # ruff: ignore[too-many-arguments]
+    def __init__(  # ruff: ignore[too-many-parameters]
         self,
         resolved: O,
         build: Callable[[O], P],
@@ -305,7 +305,7 @@ class BasePool[C: BaseConnection[Any, Any], N: PooledNative, S, P: NativePool[An
             raise InterfaceError(msg)
         return self._inner
 
-    async def _started(self, limit: float | None = None) -> P:  # ruff: ignore[unused-method-argument]
+    async def _started(self, limit: float | None = None) -> P:  # ruff: ignore[unused-method-parameter]
         return self._impl
 
     async def open(self) -> None:
@@ -395,13 +395,13 @@ class BasePool[C: BaseConnection[Any, Any], N: PooledNative, S, P: NativePool[An
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
-    async def _fetch(  # ruff: ignore[too-many-arguments, too-many-positional-arguments]
+    async def _fetch(  # ruff: ignore[too-many-parameters, too-many-positional-parameters]
         self,
         sql: str,
         params: list[object],
         mask: Sequence[ColumnFlag] | None,
-        scalar: bool,  # ruff: ignore[boolean-type-hint-positional-argument]
-        limit_one: bool,  # ruff: ignore[boolean-type-hint-positional-argument]
+        scalar: bool,  # ruff: ignore[boolean-annotated-positional-parameter]
+        limit_one: bool,  # ruff: ignore[boolean-annotated-positional-parameter]
         arity: int | None,
         shape: ShapeSpec | S | None,
     ) -> list[object]:
@@ -410,12 +410,12 @@ class BasePool[C: BaseConnection[Any, Any], N: PooledNative, S, P: NativePool[An
                 return await conn._fetch(sql, params, mask, scalar, limit_one, arity, shape)  # ruff: ignore[private-member-access]
         return await self._impl._fetch(sql, params, mask, scalar, limit_one, arity, self._native_shape(shape))  # ruff: ignore[private-member-access]
 
-    def _stream(  # ruff: ignore[too-many-arguments, too-many-positional-arguments]
+    def _stream(  # ruff: ignore[too-many-parameters, too-many-positional-parameters]
         self,
         sql: str,
         params: list[object],
         mask: Sequence[ColumnFlag] | None,
-        scalar: bool,  # ruff: ignore[boolean-type-hint-positional-argument]
+        scalar: bool,  # ruff: ignore[boolean-annotated-positional-parameter]
         arity: int | None,
         batch_size: int,
         shape: ShapeSpec | S | None,

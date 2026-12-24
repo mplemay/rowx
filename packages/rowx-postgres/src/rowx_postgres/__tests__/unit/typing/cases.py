@@ -150,7 +150,7 @@ async def pool_transaction_is_an_executor(pool: Pool) -> None:
 def negative() -> None:
     query("SELECT 1")  # error  # ty: ignore[invalid-argument-type]
     name = "users"
-    query(f"SELECT * FROM {name}")  # error  # ruff: ignore[hardcoded-sql-expression]  # ty: ignore[invalid-argument-type]
+    query(f"SELECT * FROM {name}")  # error  # ruff: ignore[suspicious-sql-string-construction]  # ty: ignore[invalid-argument-type]
     query[int]("SELECT 1")  # error  # ty: ignore[invalid-argument-type]
     query[int](f"SELECT {name}")  # error  # ty: ignore[invalid-argument-type]
 

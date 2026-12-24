@@ -25,7 +25,7 @@ def test_dsn_errors_never_carry_the_password(dsn: str) -> None:
 
 
 def test_connect_path_errors_never_carry_the_password() -> None:
-    options = ConnectOptions(host="h", password="Zq9pw", sslmode="bogus-Zq9pw")  # ruff: ignore[hardcoded-password-func-arg]
+    options = ConnectOptions(host="h", password="Zq9pw", sslmode="bogus-Zq9pw")  # ruff: ignore[hardcoded-password-argument]
     with pytest.raises(InterfaceError) as caught:
         asyncio.run(connect(options))
     for text in (str(caught.value), repr(caught.value), repr(caught.value.__cause__)):

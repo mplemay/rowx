@@ -513,7 +513,7 @@ async def test_hooks_run_for_every_lease(tmp_path: Path) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("hooked", [False, True])
-async def test_a_pool_runs_a_script_and_takes_its_connection_back(tmp_path: Path, hooked: bool) -> None:  # ruff: ignore[boolean-type-hint-positional-argument]
+async def test_a_pool_runs_a_script_and_takes_its_connection_back(tmp_path: Path, hooked: bool) -> None:  # ruff: ignore[boolean-annotated-positional-parameter]
     async def setup(_: Connection) -> None:
         pass
 

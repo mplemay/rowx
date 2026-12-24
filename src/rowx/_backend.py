@@ -6,7 +6,7 @@ if TYPE_CHECKING:
     from rowx_core.backend import Backend
 
 
-class BackendMissing(Exception):  # ruff: ignore[error-suffix-on-exception-name]
+class BackendMissing(Exception):  # ruff: ignore[exception-class-without-error-suffix]
     pass
 
 

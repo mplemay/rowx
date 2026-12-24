@@ -139,7 +139,7 @@ def test_reason_detail_names_node_or_alias(schema: str) -> None:
     (outer,) = run_describe(schema, f"SELECT p.title {join}").columns
     assert outer.reason == "OuterJoin"
     assert outer.reason_detail in {"Nested Loop", "Hash Join", "Merge Join"}
-    (boundary,) = run_describe(schema, f"SELECT x.title FROM (SELECT p.title, row_number() OVER () {join}) x").columns  # ruff: ignore[hardcoded-sql-expression]
+    (boundary,) = run_describe(schema, f"SELECT x.title FROM (SELECT p.title, row_number() OVER () {join}) x").columns  # ruff: ignore[suspicious-sql-string-construction]
     assert (boundary.reason, boundary.reason_detail) == ("ScanBoundary", "x")
     (plain,) = run_describe(schema, "SELECT id FROM users").columns
     assert plain.reason_detail is None
@@ -156,7 +156,7 @@ def test_anti_join_output_from_the_null_extended_side_is_nullable(schema: str) -
 @pytest.mark.parametrize("grouping", ["CUBE (t0.id)", "ROLLUP (t0.id)"])
 def test_sorted_grouping_set_chain_is_nullable(schema: str, grouping: str) -> None:
     sql = (
-        "SELECT t0.id, count(*) FROM users t0 FULL JOIN users t2 ON true "  # ruff: ignore[hardcoded-sql-expression]
+        "SELECT t0.id, count(*) FROM users t0 FULL JOIN users t2 ON true "  # ruff: ignore[suspicious-sql-string-construction]
         f"WHERE t0.email IS NOT NULL GROUP BY {grouping}"
     )
     assert verdicts(schema, sql) == [(True, "GroupingSets")] * 2
@@ -245,7 +245,7 @@ def test_zero_parameter_statement_is_explained_without_parentheses(schema: str) 
 @pytest.mark.parametrize("count", [1, 3, 100, 1000])
 def test_many_parameter_statement_gets_one_null_per_parameter(schema: str, count: int) -> None:
     marks = ", ".join(f"${i}::int4" for i in range(1, count + 1))
-    sql = f"SELECT p.title, u.id FROM users u LEFT JOIN posts p ON p.user_id = u.id WHERE u.id IN ({marks})"  # ruff: ignore[hardcoded-sql-expression]
+    sql = f"SELECT p.title, u.id FROM users u LEFT JOIN posts p ON p.user_id = u.id WHERE u.id IN ({marks})"  # ruff: ignore[suspicious-sql-string-construction]
     d = run_describe(schema, sql)
     assert [p.type_key for p in d.params] == ["int4"] * count
     assert [(c.nullable, c.reason) for c in d.columns] == [(True, "OuterJoin"), (False, "NotNullColumn")]
@@ -305,7 +305,7 @@ DOMAINS: Final[dict[str, str]] = {
 @pytest.mark.parametrize("domain", list(DOMAINS))
 def test_null_rejecting_domain_parameter_keeps_the_outer_join(schema: str, domain: str) -> None:
     execute(schema, *DOMAINS[domain].split("; "))
-    sql = f"SELECT p.title, u.id FROM users u LEFT JOIN posts p ON p.user_id = u.id WHERE u.id = $1::{domain}"  # ruff: ignore[hardcoded-sql-expression]
+    sql = f"SELECT p.title, u.id FROM users u LEFT JOIN posts p ON p.user_id = u.id WHERE u.id = $1::{domain}"  # ruff: ignore[suspicious-sql-string-construction]
     d = run_describe(schema, sql)
     assert [p.type_name for p in d.params] == [domain]
     assert [(c.nullable, c.reason) for c in d.columns] == [(True, "OuterJoin"), (False, "NotNullColumn")]
@@ -369,7 +369,7 @@ def test_a_domain_check_never_runs_during_describe(schema: str, sql: str, expect
 
     async def body(conn: Connection) -> tuple[list[tuple[bool, str]], object, int]:
         d = await describe(conn, sql)
-        held = await scalar(conn, f"SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND objid = {LOCK_KEY}")  # ruff: ignore[hardcoded-sql-expression]
+        held = await scalar(conn, f"SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND objid = {LOCK_KEY}")  # ruff: ignore[suspicious-sql-string-construction]
         # read while the checker's connection is still open
         return [(c.nullable, c.reason) for c in d.columns], held, advisory_locks_held(schema)
 
@@ -510,7 +510,7 @@ def test_scan_filter_keeps_overrides_and_composite_fallback(schema: str) -> None
         "INSERT INTO scan_shapes VALUES (ROW(1, 2), ROW(1, 2), ARRAY[1])",
     )
     for column in ("p", "d", "a"):
-        sql = f"SELECT {column} FROM scan_shapes WHERE {column} IS NOT NULL"  # ruff: ignore[hardcoded-sql-expression]
+        sql = f"SELECT {column} FROM scan_shapes WHERE {column} IS NOT NULL"  # ruff: ignore[suspicious-sql-string-construction]
         assert verdicts(schema, sql) == [(True, "NullableColumn")]
         with psycopg.connect(schema) as conn:
             assert conn.execute(pg_sql.SQL(sql)).fetchall()

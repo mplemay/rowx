@@ -98,7 +98,7 @@ class Spans:
 class Flaky:
     id: int
 
-    def __init__(self, *, id: int) -> None:  # ruff: ignore[builtin-argument-shadowing]
+    def __init__(self, *, id: int) -> None:  # ruff: ignore[builtin-parameter-shadowing]
         if id == 3:
             msg = "three"
             raise ValueError(msg)
@@ -562,7 +562,7 @@ VALUES_SQL: Final[str] = (
 @pytest.mark.parametrize("strict", [False, True])
 def test_value_classes_pass_through_a_model_and_a_pydantic_dataclass_unchanged(
     schema: str,
-    strict: bool,  # ruff: ignore[boolean-type-hint-positional-argument]
+    strict: bool,  # ruff: ignore[boolean-annotated-positional-parameter]
 ) -> None:
     plain = run_on(
         schema,
@@ -792,7 +792,7 @@ def test_methods_are_coroutine_functions() -> None:
     assert inspect.iscoroutinefunction(query.execute)
 
 
-async def fetch(  # ruff: ignore[too-many-arguments]
+async def fetch(  # ruff: ignore[too-many-parameters]
     conn: ConnectionImpl,
     sql: str,
     *,
@@ -1358,7 +1358,7 @@ async def test_a_script_that_copies_from_the_client_breaks_the_connection(schema
 @pytest.mark.asyncio
 @pytest.mark.server(needs="copy")
 @pytest.mark.parametrize("in_transaction", [False, True])
-async def test_a_pool_discards_a_connection_a_script_copied_into(schema: str, in_transaction: bool) -> None:  # ruff: ignore[boolean-type-hint-positional-argument]
+async def test_a_pool_discards_a_connection_a_script_copied_into(schema: str, in_transaction: bool) -> None:  # ruff: ignore[boolean-annotated-positional-parameter]
     async with asyncio.timeout(COPY_LIMIT), Pool(schema, max_size=1) as pool:
         await query_unchecked(t"CREATE TABLE scripted (n int4)").execute(pool)
         script = query_unchecked(t"COPY scripted FROM STDIN")

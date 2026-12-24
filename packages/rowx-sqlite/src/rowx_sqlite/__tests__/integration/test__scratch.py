@@ -321,7 +321,7 @@ COMPAT_CASES: Final[list[tuple[str, str, str, str, int, str]]] = [
     COMPAT_CASES,
     ids=["a renamed column is incompatible", "an unchanged schema is compatible"],
 )
-def test_check_compat_builds_one_scratch_per_revision_and_leaves_no_files(  # ruff: ignore[too-many-arguments, too-many-positional-arguments]
+def test_check_compat_builds_one_scratch_per_revision_and_leaves_no_files(  # ruff: ignore[too-many-parameters, too-many-positional-parameters]
     tmp_path: Path,
     scratch_dir: Path,
     monkeypatch: pytest.MonkeyPatch,

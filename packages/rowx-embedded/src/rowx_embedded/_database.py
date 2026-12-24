@@ -46,7 +46,7 @@ def check_options(options: ConnectOptions | None, /) -> ConnectOptions:
 
 
 class Database(BasePool):
-    def __init__(  # ruff: ignore[too-many-arguments]
+    def __init__(  # ruff: ignore[too-many-parameters]
         self,
         directory: str | PathLike[str] | None = None,
         /,
@@ -148,7 +148,7 @@ class Database(BasePool):
     def _run_start(self, future: Future[PoolImpl]) -> None:
         try:
             inner = self._start_instance()
-        except BaseException as error:  # ruff: ignore[blind-except]
+        except BaseException as error:  # ruff: ignore[catch-exception-or-base-exception]
             # a failed start leaves nothing behind, and the next use tries again
             with self._state_lock:
                 self._start = None

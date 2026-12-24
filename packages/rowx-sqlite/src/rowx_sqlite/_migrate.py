@@ -165,7 +165,7 @@ class Migrator:
         /,
         *,
         target: int | None = None,
-        all: bool = False,  # ruff: ignore[builtin-argument-shadowing]
+        all: bool = False,  # ruff: ignore[builtin-parameter-shadowing]
         dry_run: bool = False,
     ) -> tuple[MigrationResult, ...]:
         if all and target is not None:

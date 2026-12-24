@@ -30,11 +30,11 @@ The trust model of an embedded database (a private socket directory, trust authe
   it is given, and has no provenance check. The checker's `template-construction` rule
   ([Rules](checker.md#rules)) rejects that construction in every file under the include roots, and also a non-literal
   format spec in any t-string literal there.
-  - The rule is **best-effort**. `getattr` and `eval` can still build a template, so can code outside the include
-    roots, and so can generated code. The `template-construction` rule can be configured or suppressed with a native
-    rowx ignore comment; doing so hides the finding and does not add a runtime provenance check. See
-    [Rules](checker.md#rules).
-  - A runtime provenance check and an `assert_sql_safe` escape hatch were both rejected.
+    - The rule is **best-effort**. `getattr` and `eval` can still build a template, so can code outside the include
+      roots, and so can generated code. The `template-construction` rule can be configured or suppressed with a native
+      rowx ignore comment; doing so hides the finding and does not add a runtime provenance check. See
+      [Rules](checker.md#rules).
+    - A runtime provenance check and an `assert_sql_safe` escape hatch were both rejected.
 - **Migration files are trusted code.** `Migrator` and `rowx check --scratch` run their statements over the simple
   query protocol, because a file holds many statements. This is internal, and it adds no public raw-SQL escape. Only
   the table name is built into SQL by rowx, and it is parsed into quoted identifiers
@@ -58,11 +58,11 @@ The trust model of an embedded database (a private socket directory, trust authe
   `SET client_encoding` run by application SQL. When `client_encoding` leaves `UTF8`, or `standard_conforming_strings`
   turns `off`, the connection is tainted, every later call raises `InterfaceError`, and the pool discards it
   ([Session encoding watch](driver.md#session-encoding-watch)).
-  - The taint is **sticky** for the life of the connection. `UTF8` and `UNICODE` (ASCII case-insensitive) both count
-    as UTF-8. `standard_conforming_strings = off` set at role or database level taints the connection at connect.
-  - This is a backstop against **data drift**. Binary arrays and ranges are what stop element injection. A statement
-    already queued behind the `SET` can corrupt data but not change the structure of an array.
-  - `DateStyle` and `IntervalStyle` are not watched, because every decoder rowx uses is binary.
+    - The taint is **sticky** for the life of the connection. `UTF8` and `UNICODE` (ASCII case-insensitive) both count
+      as UTF-8. `standard_conforming_strings = off` set at role or database level taints the connection at connect.
+    - This is a backstop against **data drift**. Binary arrays and ranges are what stop element injection. A statement
+      already queued behind the `SET` can corrupt data but not change the structure of an array.
+    - `DateStyle` and `IntervalStyle` are not watched, because every decoder rowx uses is binary.
 
 ## Connect options
 
@@ -95,15 +95,15 @@ The trust model of an embedded database (a private socket directory, trust authe
 
 - The wire decoders parse bytes that a MITM controls under any `sslmode` weaker than `verify-full`. They **MUST**
   return `DecodeError` and never panic, because a panic surfaces in Python as `PanicException`, a `BaseException`.
-  - `crates/rowx-postgres/src/wire/` denies `clippy::indexing_slicing` and `clippy::arithmetic_side_effects`, so slices
-    use `get` and arithmetic is checked. The lints cover `wire/` only. The PyObject decoders in
-    `packages/rowx-postgres/src/codec/` and the describe and explain parsing are covered by the panic-boundary test
-    and the fuzz targets.
-  - Every `wire/` decoder, array decoding for each element family, the EXPLAIN plan JSON reader and the DSN parser
-    have a fuzz target, run with `-rss_limit_mb`. Encoders have `decode(encode(x)) == x` targets.
-  - A malformed value of every type surfaces as `DecodeError` (the panic-boundary test).
-  - The checker's own connection uses the same TLS settings, so its server bytes are untrusted below `verify-full`
-    even though its database contents are trusted.
+    - `crates/rowx-postgres/src/wire/` denies `clippy::indexing_slicing` and `clippy::arithmetic_side_effects`, so
+      slices use `get` and arithmetic is checked. The lints cover `wire/` only. The PyObject decoders in
+      `packages/rowx-postgres/src/codec/` and the describe and explain parsing are covered by the panic-boundary test
+      and the fuzz targets.
+    - Every `wire/` decoder, array decoding for each element family, the EXPLAIN plan JSON reader and the DSN parser
+      have a fuzz target, run with `-rss_limit_mb`. Encoders have `decode(encode(x)) == x` targets.
+    - A malformed value of every type surfaces as `DecodeError` (the panic-boundary test).
+    - The checker's own connection uses the same TLS settings, so its server bytes are untrusted below `verify-full`
+      even though its database contents are trusted.
 - A parameter or message of 2³¹ bytes or more raises `EncodeError` or `InterfaceError` and leaves the connection
   usable.
 
@@ -112,16 +112,16 @@ The trust model of an embedded database (a private socket directory, trust authe
 - The default `RESET_QUERY` leaves a pooled connection with none of the previous checkout's session state: advisory
   locks, cursors, `LISTEN`, every `SET`, the role and session authorization, temp tables, and
   sequence state ([Release](driver.md#release)).
-  - The batch starts with `RESET SESSION AUTHORIZATION` (which `RESET ALL` does not cover) and then `RESET ALL`, and
-    its function is `pg_catalog`-qualified.
-  - When rowx believes no transaction is open, an idle guard runs with the reset. A custom reset query is a separate
-    round trip after the guard or `ROLLBACK`. `reset_query=None` with no transaction flag sends no guard. A reset
-    inside an open transaction fails and the connection is discarded.
-  - A temp table matters because `pg_temp` is searched first for relations.
-  - `DISCARD SEQUENCES` clears `currval()` and `lastval()`. It also drops values preallocated from a sequence with
-    `CACHE` above 1, which can leave gaps.
-  - `DEALLOCATE ALL` is not part of the reset, because rowx's protocol-level statements are cached per connection.
-    SQL-level `PREPARE` is unsupported across checkouts.
+    - The batch starts with `RESET SESSION AUTHORIZATION` (which `RESET ALL` does not cover) and then `RESET ALL`, and
+      its function is `pg_catalog`-qualified.
+    - When rowx believes no transaction is open, an idle guard runs with the reset. A custom reset query is a separate
+      round trip after the guard or `ROLLBACK`. `reset_query=None` with no transaction flag sends no guard. A reset
+      inside an open transaction fails and the connection is discarded.
+    - A temp table matters because `pg_temp` is searched first for relations.
+    - `DISCARD SEQUENCES` clears `currval()` and `lastval()`. It also drops values preallocated from a sequence with
+      `CACHE` above 1, which can leave gaps.
+    - `DEALLOCATE ALL` is not part of the reset, because rowx's protocol-level statements are cached per connection.
+      SQL-level `PREPARE` is unsupported across checkouts.
 - `reset_query=None` turns the reset off, and is **unsafe for multi-tenant pools**.
 
 ## Checker
@@ -133,11 +133,11 @@ The trust model of an embedded database (a private socket directory, trust authe
 - No SQL text reaches the checker's EXPLAIN, whether the user's or a view definition. The checker prepares the
   statement and runs `EXPLAIN … EXECUTE "<name>"(NULL, …)` over its server-side name
   ([Algorithm](nullability.md#algorithm)).
-  - A view definition takes the same path. It is prepared under a pinned `search_path` and explained by name.
-  - Multi-statement SQL is still rejected by Parse.
-  - `EXPLAIN … EXECUTE` evaluates its arguments, so a statement with a domain parameter is explained through its base
-    types. No domain constraint is evaluated.
-  - The plan pass accepts exactly one result set, and its JSON must have a `Plan` key.
+    - A view definition takes the same path. It is prepared under a pinned `search_path` and explained by name.
+    - Multi-statement SQL is still rejected by Parse.
+    - `EXPLAIN … EXECUTE` evaluates its arguments, so a statement with a domain parameter is explained through its base
+      types. No domain constraint is evaluated.
+    - The plan pass accepts exactly one result set, and its JSON must have a `Plan` key.
 - Server-supplied text (message, detail, hint) is sanitised before it reaches a terminal. Text output strips Unicode
   categories Cc (except `\n` and `\t`), Zl, Zp and Cf, and surrogate-escaped C1 bytes (U+DC80 through U+DC9F). U+200C
   (ZWNJ), U+200D (ZWJ) and U+00AD (soft hyphen) are kept ([Output](checker.md#output)).

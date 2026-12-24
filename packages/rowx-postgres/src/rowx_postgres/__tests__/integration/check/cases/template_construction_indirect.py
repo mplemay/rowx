@@ -34,7 +34,7 @@ starred = [*[Template]][0]("x")  # error: [template-construction]  # ruff: ignor
 attr_in_list = [string.templatelib.Template][0]("x")  # error: [template-construction]
 module_in_list = [string.templatelib][0].Template("x")  # error: [template-construction]
 nested = list[[Template][0]]  # error: [template-construction]  # ty: ignore[invalid-type-form]
-casted = cast([Template][0], text)  # error: [template-construction]  # ruff: ignore[runtime-cast-value]  # ty: ignore[disjoint-cast]
+casted = cast([Template][0], text)  # error: [template-construction]  # ruff: ignore[cast-with-unquoted-type]  # ty: ignore[disjoint-cast]
 checked = isinstance(text, [Template][0])  # error: [template-construction]
 called = [Template][0](text)  # error: [template-construction]
 

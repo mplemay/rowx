@@ -477,7 +477,7 @@ def test_an_unusable_resolution_root_is_skipped_by_resolution(tmp_path: Path) ->
         ('[tool.rowx.rules]\nsource-shadow = "ignore"\n', [], 0, ""),
     ],
 )
-def test_source_shadow_severity(  # ruff: ignore[too-many-arguments, too-many-positional-arguments]
+def test_source_shadow_severity(  # ruff: ignore[too-many-parameters, too-many-positional-parameters]
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],

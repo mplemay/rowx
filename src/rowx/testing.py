@@ -98,7 +98,7 @@ class MigrationSource(Protocol):
     def migrations(self) -> Sequence[MigrationIdentity]: ...
 
 
-def template_name(  # ruff: ignore[too-many-arguments]
+def template_name(  # ruff: ignore[too-many-parameters]
     migrator: MigrationSource | None,
     *,
     directory: Path,

@@ -33,7 +33,7 @@ def test_migrations_are_supported(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     ("dsn", "memory"), [("sqlite::memory:", True), (DSN, False), ("sqlite:////abs/path.db", False)]
 )
-def test_only_the_in_memory_url_is_in_memory(dsn: str, memory: bool) -> None:  # ruff: ignore[boolean-type-hint-positional-argument]
+def test_only_the_in_memory_url_is_in_memory(dsn: str, memory: bool) -> None:  # ruff: ignore[boolean-annotated-positional-parameter]
     assert load().in_memory(dsn) is memory
 
 

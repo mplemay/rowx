@@ -205,7 +205,7 @@ def render(shape: Shape) -> str:
         step = ", ".join(["lvl_ + 1", *(f"r.{n}" for n in names)])
         first = _core(shape, "1")
         return " ".join([
-            f"WITH RECURSIVE r({listed}) AS ({first} UNION ALL SELECT {step} FROM r WHERE lvl_ < 2)",  # ruff: ignore[hardcoded-sql-expression]
+            f"WITH RECURSIVE r({listed}) AS ({first} UNION ALL SELECT {step} FROM r WHERE lvl_ < 2)",  # ruff: ignore[suspicious-sql-string-construction]
             "SELECT",
             ", ".join(f"r.{n}" for n in names),
             "FROM r",
@@ -261,7 +261,7 @@ def _gen_join(rng: random.Random, alias: str, earlier: str, earlier_table: str) 
     table = rng.choice(list(TABLES))
     if rng.random() < 0.2:
         limit = rng.randint(1, 2)
-        source = f"(SELECT * FROM {table} s WHERE s.id >= {earlier}.{rng.choice(_ints(earlier_table))} LIMIT {limit})"  # ruff: ignore[hardcoded-sql-expression]
+        source = f"(SELECT * FROM {table} s WHERE s.id >= {earlier}.{rng.choice(_ints(earlier_table))} LIMIT {limit})"  # ruff: ignore[suspicious-sql-string-construction]
         return Join(kind=rng.choice(LATERAL_KINDS), source=source, alias=alias, on="true")
     if rng.random() < 0.25 and _texts(table) and _texts(earlier_table):
         on = f"{alias}.{rng.choice(_texts(table))} = {earlier}.{rng.choice(_texts(earlier_table))}"
@@ -324,17 +324,17 @@ def _gen_dml(rng: random.Random) -> str:
     match kind:
         case "insert":
             email = rng.choice(["NULL", "'new@example.com'"])
-            return f"INSERT INTO users (name, email) VALUES ('zed', {email}) RETURNING {pick(plain(users))}"  # ruff: ignore[hardcoded-sql-expression]
+            return f"INSERT INTO users (name, email) VALUES ('zed', {email}) RETURNING {pick(plain(users))}"  # ruff: ignore[suspicious-sql-string-construction]
         case "update":
             value = rng.choice(["NULL", "'u@example.com'", "name"])
             where = rng.choice(["id = 1", "id < 0", "email IS NULL", "true"])
-            return f"UPDATE users SET email = {value} WHERE {where} RETURNING {pick(plain(users))}"  # ruff: ignore[hardcoded-sql-expression]
+            return f"UPDATE users SET email = {value} WHERE {where} RETURNING {pick(plain(users))}"  # ruff: ignore[suspicious-sql-string-construction]
         case "delete":
             where = rng.choice(["id > 0", "false", "title IS NOT NULL", "user_id = 1"])
-            return f"DELETE FROM posts WHERE {where} RETURNING {pick(plain(posts))}"  # ruff: ignore[hardcoded-sql-expression]
+            return f"DELETE FROM posts WHERE {where} RETURNING {pick(plain(posts))}"  # ruff: ignore[suspicious-sql-string-construction]
     values = rng.choice(["(1, 'm'), (99, 'n')", "(99, 'n')", "(1, 'm')", "(2, NULL)"])
     return (
-        f"MERGE INTO users u USING (VALUES {values}) AS v(id, name) ON u.id = v.id "  # ruff: ignore[hardcoded-sql-expression]
+        f"MERGE INTO users u USING (VALUES {values}) AS v(id, name) ON u.id = v.id "  # ruff: ignore[suspicious-sql-string-construction]
         "WHEN MATCHED THEN UPDATE SET email = v.name "
         "WHEN NOT MATCHED THEN INSERT (name) VALUES (coalesce(v.name, 'x')) "
         f"RETURNING {pick(tuple(f'u.{p}' if p in {'id', 'name', 'email'} else p for p in users))}"
@@ -389,7 +389,7 @@ async def _describe_all(dsn: str, statements: list[str]) -> list[list[tuple[bool
         for sql in statements:
             try:
                 d = await describe(conn, sql)
-            except Exception as error:  # ruff: ignore[blind-except]
+            except Exception as error:  # ruff: ignore[catch-exception-or-base-exception]
                 found.append(f"{type(error).__name__}: {error}")
             else:
                 found.append([(c.nullable, c.reason) for c in d.columns])

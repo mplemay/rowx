@@ -407,7 +407,7 @@ def lax_strings_role(schema: str) -> Iterator[str]:
         admin.execute(sql.SQL("ALTER ROLE {} SET standard_conforming_strings = off").format(sql.Identifier(role)))
         admin.execute(sql.SQL("GRANT ALL ON SCHEMA {} TO {}").format(sql.Identifier(schema_name), sql.Identifier(role)))
         try:
-            yield make_conninfo(schema, user=role, password="x")  # ruff: ignore[hardcoded-password-func-arg]
+            yield make_conninfo(schema, user=role, password="x")  # ruff: ignore[hardcoded-password-argument]
         finally:
             admin.execute(sql.SQL("DROP OWNED BY {}").format(sql.Identifier(role)))
             admin.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(role)))

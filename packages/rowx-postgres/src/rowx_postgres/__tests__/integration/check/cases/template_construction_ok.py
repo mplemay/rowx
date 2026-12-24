@@ -2,7 +2,7 @@ import string.templatelib
 from string.templatelib import (
     Interpolation,
     Template,
-    Template as T,  # ruff: ignore[camelcase-imported-as-acronym]
+    Template as T,  # ruff: ignore[camel-case-imported-as-acronym]
     convert,
 )
 from typing import TYPE_CHECKING, Annotated, Optional, cast
@@ -63,9 +63,9 @@ def types_and_inspection(
     issubclass(Template, object)
     issubclass(Template, (Template, int))
     _ = marked
-    cast(Template, x)  # ruff: ignore[runtime-cast-value]
-    cast(list[Template], x)  # ruff: ignore[runtime-cast-value]
-    cast(dict[str, Template], x)  # ruff: ignore[runtime-cast-value]
+    cast(Template, x)  # ruff: ignore[cast-with-unquoted-type]
+    cast(list[Template], x)  # ruff: ignore[cast-with-unquoted-type]
+    cast(dict[str, Template], x)  # ruff: ignore[cast-with-unquoted-type]
     isinstance(x, Template | int)
     isinstance(x, (Template, list[Template]))
     match x:
@@ -116,5 +116,5 @@ def declares_a_nonlocal_of_the_same_name() -> None:
 
 
 def mixed_unions(x: object) -> bool:
-    cast(Template | type(None), x)  # ruff: ignore[runtime-cast-value]  # ty: ignore[invalid-type-form]
+    cast(Template | type(None), x)  # ruff: ignore[cast-with-unquoted-type]  # ty: ignore[invalid-type-form]
     return isinstance(x, Template | type(None))

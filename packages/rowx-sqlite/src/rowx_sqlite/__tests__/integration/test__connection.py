@@ -700,7 +700,7 @@ async def test_a_failing_script_in_a_transaction_rolls_the_transaction_back(conn
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("in_transaction", [False, True])
-async def test_cancelling_a_script_keeps_nothing(conn: Connection, in_transaction: bool) -> None:  # ruff: ignore[boolean-type-hint-positional-argument]
+async def test_cancelling_a_script_keeps_nothing(conn: Connection, in_transaction: bool) -> None:  # ruff: ignore[boolean-annotated-positional-parameter]
     await seed(conn)
     script = query_unchecked(
         t"DELETE FROM users;"

@@ -30,7 +30,7 @@ class SqliteMigrationSession:
         self,
         *,
         target: int | None = None,
-        all: bool = False,  # ruff: ignore[builtin-argument-shadowing]
+        all: bool = False,  # ruff: ignore[builtin-parameter-shadowing]
         dry_run: bool = False,
     ) -> tuple[MigrationResult, ...]:
         return await self._migrator.revert(self._connection, target=target, all=all, dry_run=dry_run)
@@ -54,7 +54,7 @@ class SqliteMigrationSession:
 
 
 class SqliteMigrations:
-    def __init__(  # ruff: ignore[too-many-arguments]
+    def __init__(  # ruff: ignore[too-many-parameters]
         self,
         dsn: str,
         path: str | PathLike[str],

@@ -44,10 +44,10 @@ Migrations against an embedded database follow [Embedded Postgres](embedded.md#m
   `BEGIN`/`COMMIT`. `-- no-transaction\r\n` and `-- no-transaction (concurrent index)` both count, and a leading BOM
   disables it. The file is still sent as **one** simple Query. Postgres runs a multi-statement Query as one implicit
   transaction unless the file has its own transaction control.
-  - A statement that cannot run in a transaction block (`CREATE INDEX CONCURRENTLY`, `DROP INDEX CONCURRENTLY`,
-    `REINDEX … CONCURRENTLY`, `VACUUM`) **MUST** be the only statement in its file.
-  - `ALTER TYPE … ADD VALUE` followed by a use of the new value needs the value committed first, so the file is
-    `-- no-transaction` and commits in between itself.
+    - A statement that cannot run in a transaction block (`CREATE INDEX CONCURRENTLY`, `DROP INDEX CONCURRENTLY`,
+      `REINDEX … CONCURRENTLY`, `VACUUM`) **MUST** be the only statement in its file.
+    - `ALTER TYPE … ADD VALUE` followed by a use of the new value needs the value committed first, so the file is
+      `-- no-transaction` and commits in between itself.
 - **Checksum.** SHA-384 over the raw file bytes, including a BOM, with no normalisation, so checksums match sqlx byte
   for byte. The history row holds the `.up.sql` checksum. The `.down.sql` checksum is computed and never compared
   against the database. Recommend `migrations/*.sql text eol=lf` in `.gitattributes`. sqlx's `ignored_chars` setting

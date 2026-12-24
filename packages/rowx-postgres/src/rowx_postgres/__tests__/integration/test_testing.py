@@ -1329,7 +1329,7 @@ def fixture_log(created: AnyProject, constraint: str = "") -> Callable[..., None
 
     def write(path: Path, *tags: str, then: str = "") -> None:
         # a fixture file has no parameters, and the values are this module's own
-        body = "".join(f"INSERT INTO {log} (tag) VALUES ('{value}');\n" for value in tags)  # ruff: ignore[hardcoded-sql-expression]
+        body = "".join(f"INSERT INTO {log} (tag) VALUES ('{value}');\n" for value in tags)  # ruff: ignore[suspicious-sql-string-construction]
         (created.pytester.path / path).write_text(body + then, encoding="utf-8")
 
     return write

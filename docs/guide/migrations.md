@@ -33,10 +33,10 @@ migrations/
 - **`-- no-transaction`.** A file whose bytes start with `-- no-transaction` runs without the `BEGIN` and `COMMIT` rowx
   puts around other files. It is still sent as **one** simple-protocol query, and Postgres runs a multi-statement query
   as one implicit transaction. So:
-  - a statement that can't run in a transaction block (`CREATE INDEX CONCURRENTLY`, `DROP INDEX CONCURRENTLY`,
-    `REINDEX ... CONCURRENTLY`, `VACUUM`) must be the **only** statement in its file;
-  - a new enum value from `ALTER TYPE ... ADD VALUE` can't be used in the statement batch that adds it, so put the use
-    in a later migration, or give the file its own `BEGIN; ...; COMMIT;` pairs.
+    - a statement that can't run in a transaction block (`CREATE INDEX CONCURRENTLY`, `DROP INDEX CONCURRENTLY`,
+      `REINDEX ... CONCURRENTLY`, `VACUUM`) must be the **only** statement in its file;
+    - a new enum value from `ALTER TYPE ... ADD VALUE` can't be used in the statement batch that adds it, so put the use
+      in a later migration, or give the file its own `BEGIN; ...; COMMIT;` pairs.
 - **Checksums.** A history row stores the SHA-384 of the file's raw bytes (the `.up.sql` for a pair), with no
   normalisation. Changing a byte, including a line ending, makes an applied migration `modified`.
 
@@ -310,23 +310,23 @@ with TemporaryDirectory() as tmp:
 - **Line endings.** Checksums are over the raw bytes, so a checkout that rewrites line endings makes every applied
   migration `modified`. Add this to `.gitattributes`:
 
-  ```text
-  migrations/*.sql text eol=lf
-  ```
+    ```text
+    migrations/*.sql text eol=lf
+    ```
 
-- **Timeouts.** Migrations don't change `statement_timeout` or `lock_timeout`. Set them on the migrating role, or in the
-  URL, rather than in a file, since a lone `CREATE INDEX CONCURRENTLY` can't share its file with a `SET`:
+- **Timeouts.** Migrations don't change `statement_timeout` or `lock_timeout`. Set them on the migrating role, or in
+    the URL, rather than in a file, since a lone `CREATE INDEX CONCURRENTLY` can't share its file with a `SET`:
 
-  ```sql
-  ALTER ROLE migrator SET lock_timeout = '5s';
-  ```
+    ```sql
+    ALTER ROLE migrator SET lock_timeout = '5s';
+    ```
 
-  ```text
-  postgresql://migrator@db/app?options=-c%20lock_timeout%3D5s
-  ```
+    ```text
+    postgresql://migrator@db/app?options=-c%20lock_timeout%3D5s
+    ```
 
-  In a transactional file, `SET LOCAL lock_timeout = '5s';` scopes the setting to that migration. A plain `SET` stays on
-  the connection.
+    In a transactional file, `SET LOCAL lock_timeout = '5s';` scopes the setting to that migration. A plain `SET` stays
+    on the connection.
 
 - **Privileges.** The role needs `CREATE` on the schema that holds the history table, and `rowx check`'s drift gate
   needs `SELECT` on it.

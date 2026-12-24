@@ -576,7 +576,7 @@ def test_a_cancel_while_the_hold_is_taken_leaves_no_hold_file(tmp_path: Path, mo
 
 def tag(value: str) -> str:
     # a fixture file has no parameters, and the values are this module's own
-    return f"INSERT INTO log (tag) VALUES ('{value}');\n"  # ruff: ignore[hardcoded-sql-expression]
+    return f"INSERT INTO log (tag) VALUES ('{value}');\n"  # ruff: ignore[suspicious-sql-string-construction]
 
 
 def test_fixtures_load_in_order_from_the_module_down_to_the_test(project: Project) -> None:
@@ -616,7 +616,7 @@ def test_fixtures_never_use_a_table_the_project_has(project: Project) -> None:
 def test_a_bad_fixture_fails_its_test_with_the_file_and_the_test(project: Project) -> None:
     project.write_migration(2, "CREATE TABLE log (id INTEGER PRIMARY KEY, tag TEXT NOT NULL);")
     project.write_fixture("fixtures/one.sql", tag("one"))
-    project.write_fixture("fixtures/broken.sql", tag("broken") + "INSERT INTO nowhere VALUES (1);")  # ruff: ignore[hardcoded-sql-expression]
+    project.write_fixture("fixtures/broken.sql", tag("broken") + "INSERT INTO nowhere VALUES (1);")  # ruff: ignore[suspicious-sql-string-construction]
     project.write_fixture("test_failing.py", FAILING_INNER)
     result = project.run("test_failing.py")
     result.assert_outcomes(passed=1, errors=4)

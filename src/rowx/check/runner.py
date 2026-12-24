@@ -416,14 +416,14 @@ def _template(site: _Site) -> ast.expr:
     return template
 
 
-def _report(  # ruff: ignore[too-many-arguments]
+def _report(  # ruff: ignore[too-many-parameters]
     site: _Site,
     rule: Rule,
     message: str,
     span: Span,
     *,
     notes: tuple[str, ...] = (),
-    help: str | None = None,  # ruff: ignore[builtin-argument-shadowing]
+    help: str | None = None,  # ruff: ignore[builtin-parameter-shadowing]
     label: str | None = None,
     column_index: int | None = None,
     field: str | None = None,
@@ -700,7 +700,7 @@ def _vocabulary_backend(dsn: str | None) -> CheckerBackend | None:
     return None
 
 
-def _file_sites(  # ruff: ignore[too-many-arguments, too-many-positional-arguments]
+def _file_sites(  # ruff: ignore[too-many-parameters, too-many-positional-parameters]
     graph: ModuleGraph,
     roots: tuple[Path, ...],
     path: Path,
@@ -748,7 +748,7 @@ def _file_sites(  # ruff: ignore[too-many-arguments, too-many-positional-argumen
     return reports, sites
 
 
-def _collect(  # ruff: ignore[too-many-arguments, too-many-positional-arguments]
+def _collect(  # ruff: ignore[too-many-parameters, too-many-positional-parameters]
     config: Config,
     files: Iterable[Path],
     stats: Statistics,
@@ -804,7 +804,7 @@ def count_statements(config: Config, files: Iterable[Path], dsn: str, boundary: 
     return len({site.sourcemap.sql for site in sites})
 
 
-async def run_check(  # ruff: ignore[too-many-arguments, too-many-positional-arguments]
+async def run_check(  # ruff: ignore[too-many-parameters, too-many-positional-parameters]
     config: Config,
     files: Iterable[Path],
     dsn: str | None,

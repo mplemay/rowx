@@ -378,7 +378,7 @@ def _check(args: Namespace) -> tuple[RunResult, Path]:
         raise CheckError(strip_controls(_redacted(str(error), dsn, state))) from None
     except BackendMissing, UnsupportedSchemeError, UnsupportedCapabilityError:
         raise
-    except Exception as error:  # ruff: ignore[blind-except]
+    except Exception as error:  # ruff: ignore[catch-exception-or-base-exception]
         msg = f"internal error: {type(error).__name__}: {strip_controls(_redacted(str(error), dsn, state))}"
         raise CheckError(msg) from None
     else:

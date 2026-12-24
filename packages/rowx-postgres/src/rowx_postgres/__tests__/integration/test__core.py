@@ -1742,7 +1742,7 @@ def ranges_equal(left: object, right: object) -> bool:
 # the server's own numeric reading of the same literal, at the scale lc_monetary gives it (two places here)
 def _money_matches(dsn: str, case: Case, value: object) -> bool:
     if isinstance(value, list):
-        scaled = f"SELECT array(SELECT (e::numeric * 100)::int8 FROM unnest('{case.literal}'::money[]) e)"  # ruff: ignore[hardcoded-sql-expression]
+        scaled = f"SELECT array(SELECT (e::numeric * 100)::int8 FROM unnest('{case.literal}'::money[]) e)"  # ruff: ignore[suspicious-sql-string-construction]
         _, expected = _psycopg_outcome(dsn, scaled)
         return [item.minor_units if isinstance(item, Money) else None for item in value] == expected
     _, expected = _psycopg_outcome(dsn, f"SELECT ('{case.literal}'::money::numeric * 100)::int8")
@@ -1893,7 +1893,7 @@ def spec(
     return key, None if unknown else (names or (key,)), required, flags
 
 
-def shape(  # ruff: ignore[too-many-arguments]
+def shape(  # ruff: ignore[too-many-parameters]
     ctor: object,
     form: str,
     fields: list[Field],
@@ -1962,7 +1962,7 @@ async def drain(handle: object) -> tuple[list[object], BaseException | None]:
     try:
         while batch := await handle._next():  # ty: ignore[missing-attribute]
             rows.extend(batch)
-    except BaseException as err:  # ruff: ignore[blind-except]
+    except BaseException as err:  # ruff: ignore[catch-exception-or-base-exception]
         return rows, err
     return rows, None
 

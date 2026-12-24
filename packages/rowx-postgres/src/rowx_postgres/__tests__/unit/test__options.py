@@ -71,10 +71,10 @@ def test_long_options_map_dashes_to_underscores() -> None:
 @pytest.mark.parametrize(
     "options",
     [
-        ConnectOptions(host="h", password="Zq9pw", sslmode="bogus-Zq9pw"),  # ruff: ignore[hardcoded-password-func-arg]
+        ConnectOptions(host="h", password="Zq9pw", sslmode="bogus-Zq9pw"),  # ruff: ignore[hardcoded-password-argument]
         ConnectOptions(
             host="h",
-            password="Zq9pw",  # ruff: ignore[hardcoded-password-func-arg]
+            password="Zq9pw",  # ruff: ignore[hardcoded-password-argument]
             sslmode="verify-full",
             sslrootcert="/nonexistent/Zq9pw/ca.pem",
         ),
@@ -126,7 +126,7 @@ def test_dsn_errors_never_echo_the_password(dsn: str) -> None:
 @pytest.mark.parametrize(
     ("options", "key"),
     [
-        (ConnectOptions(password="a\x00b"), "password"),  # ruff: ignore[hardcoded-password-func-arg]
+        (ConnectOptions(password="a\x00b"), "password"),  # ruff: ignore[hardcoded-password-argument]
         (ConnectOptions(extra={"sslpassword": "a\nb"}), "sslpassword"),
         (ConnectOptions(server_settings={"work_mem": "a\tb"}), "work_mem"),
         (ConnectOptions(server_settings={"a\tb": "1"}), "a\\tb"),

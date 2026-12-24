@@ -149,11 +149,11 @@ class _BaseQuery[T]:
         return QueryResult(rows_affected=rows_affected)
 
 
-class query[T = None](_BaseQuery[T]):  # ruff: ignore[invalid-class-name]
+class query[T = None](_BaseQuery[T]):  # ruff: ignore[non-camel-case-class-name]
     _dynamic: ClassVar[bool] = False
 
 
-class query_unchecked[T = None](_BaseQuery[T]):  # ruff: ignore[invalid-class-name]
+class query_unchecked[T = None](_BaseQuery[T]):  # ruff: ignore[non-camel-case-class-name]
     _dynamic: ClassVar[bool] = True
 
     # only here: the checker prepares one statement at a time, so it cannot check a script

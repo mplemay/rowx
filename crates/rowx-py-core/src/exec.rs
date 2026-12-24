@@ -90,7 +90,7 @@ impl<M: Manage> Access<M> {
 ///
 /// # Errors
 /// Any Python error from registering the callback.
-pub fn on_cancel(future: &Bound<'_, PyAny>, f: impl Fn() + Send + 'static) -> PyResult<()> {
+pub fn on_cancel(future: &Bound<'_, PyAny>, f: impl Fn() + Send + Sync + 'static) -> PyResult<()> {
     let callback = PyCFunction::new_closure(future.py(), None, None, move |args, _kwargs| {
         if let Ok(done) = args.get_item(0)
             && done.call_method0("cancelled")?.is_truthy()?

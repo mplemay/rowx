@@ -1,5 +1,7 @@
 // the self-describing snapshot container: MAGIC | u32 BE header length | JSON header | engine backup bytes
 
+use std::fmt::Write as _;
+
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -47,7 +49,13 @@ pub enum SnapshotError {
 
 #[must_use]
 pub fn sha256_hex(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    Sha256::digest(bytes)
+        .iter()
+        .fold(String::new(), |mut hex, byte| {
+            // writing to a String cannot fail
+            let _ = write!(hex, "{byte:02x}");
+            hex
+        })
 }
 
 /// Wraps an engine backup into a snapshot.
@@ -178,6 +186,14 @@ mod tests {
             wasm_sha256: "ab".repeat(32),
             extensions: vec!["citext".into(), "hstore".into()],
         }
+    }
+
+    #[test]
+    fn a_digest_is_zero_padded_lowercase_hex() {
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
     }
 
     #[test]

@@ -179,7 +179,7 @@ async def test_execute_script_returns_one_result_per_statement() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("nested", [False, True])
-async def test_execute_script_rejects_interpolated_values_before_sending(nested: bool) -> None:  # ruff: ignore[boolean-type-hint-positional-argument]
+async def test_execute_script_rejects_interpolated_values_before_sending(nested: bool) -> None:  # ruff: ignore[boolean-annotated-positional-parameter]
     conn = FakeExecutor(dialect=FakeCompiler(marker="?"))
     value = "1); DROP TABLE x; --"
     inner = t"INSERT INTO x VALUES ({value})"

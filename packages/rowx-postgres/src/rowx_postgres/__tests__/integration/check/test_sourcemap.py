@@ -62,7 +62,7 @@ def expected_error_span(
 
 
 @pytest.mark.parametrize("corrupted", [False, True], ids=["exact", "inexact"])
-def test_server_error_positions_map_to_the_source(schema: str, corrupted: bool) -> None:  # ruff: ignore[boolean-type-hint-positional-argument]
+def test_server_error_positions_map_to_the_source(schema: str, corrupted: bool) -> None:  # ruff: ignore[boolean-annotated-positional-parameter]
     cases: list[tuple[Case, SourceMap]] = []
     for seed in SEEDS:
         rng = seeded(seed)

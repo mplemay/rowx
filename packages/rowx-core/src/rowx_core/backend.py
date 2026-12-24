@@ -169,7 +169,7 @@ class Migrator[E](Protocol):
         /,
         *,
         target: int | None = None,
-        all: bool = False,  # ruff: ignore[builtin-argument-shadowing]
+        all: bool = False,  # ruff: ignore[builtin-parameter-shadowing]
         dry_run: bool = False,
     ) -> Sequence[MigrationResult]: ...
     async def skip(
@@ -184,7 +184,7 @@ class MigrationSession(Protocol):
         self,
         *,
         target: int | None = None,
-        all: bool = False,  # ruff: ignore[builtin-argument-shadowing]
+        all: bool = False,  # ruff: ignore[builtin-parameter-shadowing]
         dry_run: bool = False,
     ) -> Sequence[MigrationResult]: ...
     async def skip(self, *, target: int | None = None, dry_run: bool = False) -> Sequence[MigrationResult]: ...
@@ -310,7 +310,7 @@ class Provisioner(Protocol):
 
 
 class MigrationFactory(Protocol):
-    def __call__(  # ruff: ignore[too-many-arguments]
+    def __call__(  # ruff: ignore[too-many-parameters]
         self,
         dsn: str,
         path: str | PathLike[str],
@@ -392,7 +392,7 @@ class Backend:
             raise UnsupportedCapabilityError(capability)
         return self.admin_factory(dsn)
 
-    def migrations(  # ruff: ignore[too-many-arguments]
+    def migrations(  # ruff: ignore[too-many-parameters]
         self,
         dsn: str,
         path: str | PathLike[str],

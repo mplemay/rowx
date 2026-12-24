@@ -108,7 +108,7 @@ class FieldPlan:
     members: EnumMembers | None = field(default=None, compare=False)
 
 
-def column_flag(nullable: bool, flags: int, members: EnumMembers | None) -> ColumnFlag:  # ruff: ignore[boolean-type-hint-positional-argument]
+def column_flag(nullable: bool, flags: int, members: EnumMembers | None) -> ColumnFlag:  # ruff: ignore[boolean-annotated-positional-parameter]
     bits = int(nullable) | flags
     return bits if members is None else (bits, *members)
 

@@ -50,7 +50,7 @@ class Pool(BasePool[Connection, ConnectionImpl, RowShape, PoolImpl, ConnectOptio
     def compiler(self) -> Compiler:
         return COMPILER
 
-    def __init__(  # ruff: ignore[too-many-arguments]
+    def __init__(  # ruff: ignore[too-many-parameters]
         self,
         options: str | ConnectOptions,
         /,

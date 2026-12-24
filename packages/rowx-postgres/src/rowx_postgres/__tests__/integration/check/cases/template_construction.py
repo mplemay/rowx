@@ -1,7 +1,7 @@
 from string.templatelib import (
     Interpolation,
     Template,
-    Template as T,  # ruff: ignore[camelcase-imported-as-acronym]
+    Template as T,  # ruff: ignore[camel-case-imported-as-acronym]
 )
 
 from rowx import query_unchecked

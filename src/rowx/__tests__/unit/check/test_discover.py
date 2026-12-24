@@ -923,7 +923,7 @@ def test_templatelib_ambiguous_indirect_use_is_recorded_for_mixed_name() -> None
         ("from string import templatelib\nx = templatelib.__dict__", "private", "__dict__", False),
     ],
 )
-def test_templatelib_non_public_names(source: str, kind: str | None, name: str | None, called: bool) -> None:  # ruff: ignore[boolean-type-hint-positional-argument]
+def test_templatelib_non_public_names(source: str, kind: str | None, name: str | None, called: bool) -> None:  # ruff: ignore[boolean-annotated-positional-parameter]
     result = run(source)
     if called:
         [call] = result.templates.calls
