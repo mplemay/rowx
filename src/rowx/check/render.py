@@ -9,7 +9,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
     from pathlib import Path
 
-    from rowx.check.model import Diagnostic, Span
+    from rowx.check.model import Diagnostic, Rewrite, Span
 
 TAB_WIDTH: Final[int] = 4
 # kept: newline and tab, the joiners that real text needs (ZWNJ, ZWJ) and the soft hyphen
@@ -39,6 +39,7 @@ class Report:
     wider_nullability: bool = False
     severity: Literal["error", "warning"] = "error"
     operational: bool = False
+    fix: Rewrite | None = None
 
 
 type _TemplateReason = Literal[
