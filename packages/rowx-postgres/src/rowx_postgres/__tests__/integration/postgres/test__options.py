@@ -103,10 +103,16 @@ def test_overriding_host_and_port_replaces_a_multi_host_dsn() -> None:
         asyncio.run(run())
 
 
-@pytest.mark.parametrize("dsn", ["host=h sslcert=/x", "postgresql://h/db?sslkey=/x", "host=h sslcrl=/x"])
-def test_unsupported_ssl_keys_are_interface_errors(dsn: str) -> None:
+def test_unsupported_ssl_keys_are_interface_errors() -> None:
     with pytest.raises(InterfaceError):
-        ConnectOptions.from_dsn(dsn)
+        ConnectOptions.from_dsn("host=h sslcrl=/x")
+
+
+# the parse accepts one half, so that an override can supply the other; connecting does not
+@pytest.mark.parametrize("dsn", ["host=h sslcert=/x", "postgresql://h/db?sslkey=/x"])
+def test_half_a_client_certificate_is_an_interface_error_on_connect(dsn: str) -> None:
+    with pytest.raises(InterfaceError, match="needs ssl"):
+        asyncio.run(connect(ConnectOptions.from_dsn(dsn)))
 
 
 @pytest.mark.db

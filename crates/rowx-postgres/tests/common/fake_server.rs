@@ -14,7 +14,8 @@ use std::thread;
 use std::time::Duration;
 
 use rustls::crypto::ring;
-use rustls::{ServerConfig, ServerConnection, StreamOwned};
+use rustls::server::WebPkiClientVerifier;
+use rustls::{RootCertStore, ServerConfig, ServerConnection, StreamOwned};
 
 const SSL_REQUEST: u32 = 80_877_103;
 const CANCEL_REQUEST: u32 = 80_877_102;
@@ -137,7 +138,23 @@ impl FakeServer {
         certs: Option<&Path>,
         stem: &str,
     ) -> io::Result<Self> {
-        let tls = certs.map(|dir| tls_config(dir, stem)).transpose()?;
+        let tls = certs.map(|dir| tls_config(dir, stem, false)).transpose()?;
+        Self::serve(scripts, tls)
+    }
+
+    /// As `start`, but the handshake fails unless the client presents a certificate signed by `ca.crt`.
+    ///
+    /// # Errors
+    /// When the socket cannot be bound or the TLS material cannot be read.
+    #[allow(
+        dead_code,
+        reason = "not every test file asks for a client certificate"
+    )]
+    pub fn start_requiring_client_cert(scripts: Vec<Script>, certs: &Path) -> io::Result<Self> {
+        Self::serve(scripts, Some(tls_config(certs, "server", true)?))
+    }
+
+    fn serve(scripts: Vec<Script>, tls: Option<Arc<ServerConfig>>) -> io::Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let addr = listener.local_addr()?;
         let shared = Arc::new(Shared {
@@ -227,7 +244,7 @@ pub fn certs_dir() -> PathBuf {
     )
 }
 
-fn tls_config(dir: &Path, stem: &str) -> io::Result<Arc<ServerConfig>> {
+fn tls_config(dir: &Path, stem: &str, client_auth: bool) -> io::Result<Arc<ServerConfig>> {
     let invalid = |what: &str| io::Error::new(io::ErrorKind::InvalidData, what.to_owned());
     let chain = rustls_pemfile::certs(&mut io::BufReader::new(std::fs::File::open(
         dir.join(format!("{stem}.crt")),
@@ -240,10 +257,23 @@ fn tls_config(dir: &Path, stem: &str) -> io::Result<Arc<ServerConfig>> {
     // the same ring provider as the client in `tls.rs`, which explains the deprecation
     #[allow(deprecated)]
     let provider = Arc::new(ring::default_provider());
-    let mut config = ServerConfig::builder_with_provider(provider)
+    let builder = ServerConfig::builder_with_provider(Arc::clone(&provider))
         .with_safe_default_protocol_versions()
-        .map_err(|_| invalid("protocol versions"))?
-        .with_no_client_auth()
+        .map_err(|_| invalid("protocol versions"))?;
+    let builder = if client_auth {
+        let mut roots = RootCertStore::empty();
+        let ca = std::fs::File::open(dir.join("ca.crt"))?;
+        for cert in rustls_pemfile::certs(&mut io::BufReader::new(ca)) {
+            roots.add(cert?).map_err(|_| invalid("client CA"))?;
+        }
+        let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
+            .build()
+            .map_err(|_| invalid("client verifier"))?;
+        builder.with_client_cert_verifier(verifier)
+    } else {
+        builder.with_no_client_auth()
+    };
+    let mut config = builder
         .with_single_cert(chain, key)
         .map_err(|_| invalid("certificate"))?;
     // tickets are extra records after the handshake; the script only wants postgres messages

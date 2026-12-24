@@ -2199,6 +2199,36 @@ def test_the_whole_generic_base_chain_is_counted_even_when_only_the_row_class_ha
     assert "deeper than 16" in resolution.diagnostic.message
 
 
+PACKAGE_ROWS: Final[str] = "from dataclasses import dataclass\n@dataclass\nclass User:\n    id: int\n"
+
+
+@pytest.mark.parametrize("statement", ["from . import rows", "from acme import rows", "from . import rows as rows"])
+@pytest.mark.parametrize(
+    ("head", "row"),
+    [("import acme\n", "acme.rows.User"), ("from acme import rows\n", "rows.User")],
+)
+def test_a_package_that_imports_its_own_submodule_is_not_a_cycle(
+    tmp_path: Path, statement: str, head: str, row: str
+) -> None:
+    write(
+        tmp_path,
+        {
+            "acme/__init__.py": f"{statement}\n",
+            "acme/rows.py": PACKAGE_ROWS,
+            "main.py": head + QUERY.format(t=row),
+        },
+    )
+    assert [field.names for field in row_type(resolve(tmp_path, "main.py")).fields] == [("id",)]
+
+
+def test_a_package_that_imports_a_missing_submodule_says_so(tmp_path: Path) -> None:
+    write(
+        tmp_path,
+        {"acme/__init__.py": "from . import rows\n", "main.py": "import acme\n" + QUERY.format(t="acme.rows.User")},
+    )
+    assert "`rows` isn't defined in a project module" in str(resolve(tmp_path, "main.py"))
+
+
 def test_a_generic_row_type_never_imports_the_user_module(tmp_path: Path) -> None:
     write(
         tmp_path,
