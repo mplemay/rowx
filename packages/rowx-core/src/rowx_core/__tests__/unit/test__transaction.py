@@ -72,6 +72,7 @@ def test_queries_run_on_the_connection_and_the_transaction_ends_once() -> None:
     async def body() -> Tx:
         async with transaction(conn, native) as tx:
             assert await tx._execute("update t", []) == 3
+            assert await tx._execute_script("a; b") == [3]
             fetched = await tx._fetch("select 1", [], None, False, False, None, None)  # ruff: ignore[boolean-positional-value-in-call]
             assert fetched == [1]
             stream = tx._stream("select 1", [], None, False, None, 1, None)  # ruff: ignore[boolean-positional-value-in-call]

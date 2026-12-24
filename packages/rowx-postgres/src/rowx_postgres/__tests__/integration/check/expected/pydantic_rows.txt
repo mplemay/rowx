@@ -12,7 +12,7 @@ error[missing-column]: field "id" of `Aliased` has no column
 4 | query[Aliased](t"SELECT id, name FROM users")
   |       ^^^^^^^ row type
   |
-  = note: field defined at <root>/app/models.py:6:5
+  = note: field defined at app/models.py:6:5
   = help: select a column named "id", alias one with AS id, or give the field a default
 
 error[duplicate-column]: columns 1 "id" and 2 "user_id" both map to field "id" of `Either`
@@ -21,7 +21,7 @@ error[duplicate-column]: columns 1 "id" and 2 "user_id" both map to field "id" o
 8 | query[Either](t"SELECT id, id AS user_id, name FROM users")
   |       ^^^^^^ row type
   |
-  = note: field defined at <root>/app/models.py:11:5
+  = note: field defined at app/models.py:11:5
   = help: select only one of "id" and "user_id"
 
 error[ambiguous-column]: column 1 "y" matches fields "x" and "y" of `Overlap`
@@ -30,8 +30,8 @@ error[ambiguous-column]: column 1 "y" matches fields "x" and "y" of `Overlap`
 9 | query[Overlap](t"SELECT id AS y FROM users")
   |       ^^^^^^^ row type
   |
-  = note: field defined at <root>/app/models.py:16:5
-  = note: field defined at <root>/app/models.py:17:5
+  = note: field defined at app/models.py:16:5
+  = note: field defined at app/models.py:17:5
   = help: give the fields distinct aliases, or remove populate_by_name if it causes the overlap
 
 error[type-mismatch]: column 2 "name" is `str` but field "name" of `Choices` is `int`
@@ -40,7 +40,7 @@ error[type-mismatch]: column 2 "name" is `str` but field "name" of `Choices` is 
 10 | query[Choices](t"SELECT id AS a, name FROM users")
    |       ^^^^^^^ row type
    |
-   = note: field defined at <root>/app/models.py:22:5
+   = note: field defined at app/models.py:22:5
    = note: names not checked: field `id` uses AliasChoices
 
 error[type-mismatch]: column 2 "name" is `str` but field "name" of `Choices` is `int`
@@ -49,7 +49,7 @@ error[type-mismatch]: column 2 "name" is `str` but field "name" of `Choices` is 
 11 | query[Choices](t"SELECT id AS b, name, 1 AS extra FROM users")
    |       ^^^^^^^ row type
    |
-   = note: field defined at <root>/app/models.py:22:5
+   = note: field defined at app/models.py:22:5
    = note: names not checked: field `id` uses AliasChoices
 
 error[type-mismatch]: column 2 "score" is `decimal.Decimal` but field "score" of `Score` is `int`
@@ -58,7 +58,7 @@ error[type-mismatch]: column 2 "score" is `decimal.Decimal` but field "score" of
 13 | query[Score](t"SELECT id, 9.5::numeric AS score FROM users")
    |       ^^^^^ row type
    |
-   = note: field defined at <root>/app/models.py:37:5
+   = note: field defined at app/models.py:37:5
 
 error[duplicate-column]: columns 1 "id" and 2 "user_id" both map to field "id" of `Row`
   --> queries.py:14:7
@@ -66,5 +66,5 @@ error[duplicate-column]: columns 1 "id" and 2 "user_id" both map to field "id" o
 14 | query[Row](t"SELECT id, id AS user_id, name FROM users")
    |       ^^^ row type
    |
-   = note: field defined at <root>/app/models.py:42:5
+   = note: field defined at app/models.py:42:5
    = help: select only one of "id" and "user_id"

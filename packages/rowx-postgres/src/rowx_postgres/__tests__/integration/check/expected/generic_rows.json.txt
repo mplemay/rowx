@@ -9,8 +9,8 @@
     "end_line": 4,
     "end_col": 16,
     "notes": [
-      "field defined at <root>/app/models.py:7:5",
-      "`Page` is generic, defined at <root>/app/models.py:5:1, with T = int"
+      "field defined at app/models.py:7:5",
+      "`Page` is generic, defined at app/models.py:5:1, with T = int"
     ],
     "help": null,
     "sqlstate": null,
@@ -28,8 +28,8 @@
     "end_line": 6,
     "end_col": 17,
     "notes": [
-      "field defined at <root>/app/models.py:18:5",
-      "`Child` is generic, defined at <root>/app/models.py:17:1, with U = int"
+      "field defined at app/models.py:18:5",
+      "`Child` is generic, defined at app/models.py:17:1, with U = int"
     ],
     "help": null,
     "sqlstate": null,
@@ -47,8 +47,8 @@
     "end_line": 7,
     "end_col": 16,
     "notes": [
-      "alias defined at <root>/app/models.py:21:1",
-      "generic alias `Rows` defined at <root>/app/models.py:21:1, with X = int"
+      "alias defined at app/models.py:21:1",
+      "generic alias `Rows` defined at app/models.py:21:1, with X = int"
     ],
     "help": null,
     "sqlstate": null,

@@ -2,6 +2,9 @@ import asyncio
 import hashlib
 import os
 import secrets
+import sys
+import zipfile
+from importlib.resources import files
 from typing import TYPE_CHECKING, Final
 
 import psycopg
@@ -26,6 +29,7 @@ from rowx import query, query_unchecked
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator
+    from importlib.resources.abc import Traversable
     from pathlib import Path
 
 pytestmark = [pytest.mark.db]
@@ -41,6 +45,18 @@ def write(directory: Path, name: str, text: str) -> None:
 def reversible(directory: Path, version: int, table: str) -> None:
     write(directory, f"{version}_{table}.up.sql", f"CREATE TABLE {table} (id int4);")
     write(directory, f"{version}_{table}.down.sql", f"DROP TABLE {table};")
+
+
+def zipped(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, contents: dict[str, str]) -> Traversable:
+    package = f"zipped_{tmp_path.name}"
+    with zipfile.ZipFile(tmp_path / "app.zip", "w") as archive:
+        archive.writestr(f"{package}/__init__.py", "")
+        for name, text in contents.items():
+            archive.writestr(f"{package}/migrations/{name}", text)
+    monkeypatch.syspath_prepend(str(tmp_path / "app.zip"))
+    resource = files(package) / "migrations"
+    monkeypatch.delitem(sys.modules, package)
+    return resource
 
 
 async def table_exists(conn: Connection | Pool, name: str) -> bool:
@@ -86,6 +102,28 @@ def test_run_on_a_connection_applies_in_version_order(schema: str, tmp_path: Pat
             assert await migrator.run(conn) == ()
             # the lock is released and the connection is usable
             assert await advisory_locks(conn, await backend_pid(conn)) == 0
+
+    asyncio.run(run())
+
+
+def test_run_and_revert_from_a_zipped_package(schema: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    reversible(tmp_path, 1, "first")
+    contents = {path.name: path.read_text(encoding="utf-8") for path in tmp_path.iterdir()}
+    plain = Migrator(tmp_path)
+    packaged = Migrator(zipped(tmp_path, monkeypatch, contents))
+    assert [(m.checksum, m.down_checksum) for m in packaged.migrations] == [
+        (m.checksum, m.down_checksum) for m in plain.migrations
+    ]
+
+    async def run() -> None:
+        async with await connect(schema) as conn:
+            assert [r.migration.version for r in await packaged.run(conn)] == [1]
+            assert await table_exists(conn, "first")
+            # the directory form reads the same history as applied and unmodified
+            assert [s.state for s in await plain.info(conn)] == ["applied"]
+            assert await plain.run(conn) == ()
+            assert [r.migration.version for r in await packaged.revert(conn)] == [1]
+            assert not await table_exists(conn, "first")
 
     asyncio.run(run())
 

@@ -9,7 +9,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
     from pathlib import Path
 
-    from rowx.check.model import Diagnostic, Span
+    from rowx.check.model import Diagnostic, Rewrite, Span
 
 TAB_WIDTH: Final[int] = 4
 # kept: newline and tab, the joiners that real text needs (ZWNJ, ZWJ) and the soft hyphen
@@ -39,6 +39,7 @@ class Report:
     wider_nullability: bool = False
     severity: Literal["error", "warning"] = "error"
     operational: bool = False
+    fix: Rewrite | None = None
 
 
 type _TemplateReason = Literal[
@@ -182,6 +183,14 @@ def _relative(path: Path, root: Path | None) -> str:
     return path.as_posix()
 
 
+# notes name a place as "defined at <path>:<line>:<col>"; a path under the root is shown as `_relative` would show it
+def _notes(diagnostic: Diagnostic, root: Path | None) -> list[str]:
+    if root is None:
+        return list(diagnostic.notes)
+    prefix = f"defined at {root.as_posix().rstrip('/')}/"
+    return [note.replace(prefix, "defined at ") for note in diagnostic.notes]
+
+
 def _block(report: Report, source: str | None, width: int, root: Path | None) -> list[str]:
     diagnostic = report.diagnostic
     span = diagnostic.span
@@ -193,7 +202,7 @@ def _block(report: Report, source: str | None, width: int, root: Path | None) ->
     if source is not None and 1 <= span.line <= len(_source_lines(source)):
         out.append(f"{pad} |")
         out.extend(_snippet(report, source, width))
-    trailer = [f"= note: {strip_controls(note)}" for note in diagnostic.notes]
+    trailer = [f"= note: {strip_controls(note)}" for note in _notes(diagnostic, root)]
     if report.help is not None:
         trailer.append(f"= help: {strip_controls(report.help)}")
     if trailer:
@@ -231,7 +240,7 @@ def render_json(reports: Iterable[Report], root: Path | None = None) -> str:
             "col": span.col,
             "end_line": span.end_line,
             "end_col": span.end_col,
-            "notes": list(diagnostic.notes),
+            "notes": _notes(diagnostic, root),
             "help": report.help,
             "sqlstate": report.sqlstate,
             # only a backend with a native error name adds it, so PostgreSQL output is unchanged

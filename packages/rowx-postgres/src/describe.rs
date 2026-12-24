@@ -44,6 +44,7 @@ pub struct ColumnInfo {
     type_name: String,
     type_key: Option<String>,
     element_key: Option<String>,
+    enum_labels: Option<Vec<String>>,
     table_oid: Option<u32>,
     attnum: Option<i16>,
     nullable: bool,
@@ -84,6 +85,7 @@ impl From<pg::ColumnInfo> for ColumnInfo {
         Self {
             type_key: key(&c.type_key),
             element_key: c.element_key.map(str::to_owned),
+            enum_labels: c.enum_labels,
             reason: c.reason.name().to_owned(),
             reason_detail: c.reason.detail().map(str::to_owned),
             name: c.name,
