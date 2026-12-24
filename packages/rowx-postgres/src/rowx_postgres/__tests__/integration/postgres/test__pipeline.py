@@ -2,6 +2,7 @@ import asyncio
 import time
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, replace
+from enum import StrEnum
 from typing import TYPE_CHECKING, Final
 
 import pytest
@@ -24,6 +25,16 @@ LOCK: Final[int] = 298
 class User:
     id: int
     name: str
+
+
+class Mood(StrEnum):
+    HAPPY = "happy"
+    SAD = "sad"
+
+
+@dataclass
+class Feeling:
+    mood: Mood | None
 
 
 def run_with_one[T](dsn: str, body: Callable[[Connection], Awaitable[T]]) -> T:
@@ -66,6 +77,23 @@ def test_results_reach_their_own_callers_and_statements_run_in_call_order(schema
         assert results[4] == 5
         assert results[5:] == list(range(50))
         assert await names(conn) == ["a", "b"]
+
+    run_with_one(schema, body)
+
+
+def test_a_str_enum_is_read_in_every_row_form(schema: str) -> None:
+    async def body(conn: Connection) -> None:
+        await query(t"CREATE TYPE pipe_mood AS ENUM ('happy', 'sad')").execute(conn)
+        async with conn.pipeline() as pipe:
+            found = await asyncio.gather(
+                query[Mood](t"SELECT 'sad'::pipe_mood").one(pipe),
+                query[tuple[int, Mood | None]](t"SELECT 1, NULL::pipe_mood").one(pipe),
+                query[list[Mood]](t"SELECT ARRAY['sad', 'happy']::pipe_mood[]").one(pipe),
+                query[Feeling](t"SELECT 'happy'::pipe_mood AS mood").one(pipe),
+            )
+        assert found == [Mood.SAD, (1, None), [Mood.SAD, Mood.HAPPY], Feeling(Mood.HAPPY)]
+        assert found[0] is Mood.SAD
+        assert found[3].mood is Mood.HAPPY
 
     run_with_one(schema, body)
 

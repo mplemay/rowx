@@ -149,7 +149,7 @@ class Pipeline:
         self,
         sql: str,
         params: list[object],
-        mask: Sequence[int] | None,
+        mask: Sequence[ColumnFlag] | None,
         scalar: bool,
         limit_one: bool,
         arity: int | None,

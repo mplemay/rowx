@@ -8,7 +8,7 @@ use rowx_postgres::cancel::Cancel;
 use rowx_postgres::error::Error;
 use rowx_postgres::pipeline::Pipeline as PgPipeline;
 use rowx_py_core::exec::on_cancel;
-use rowx_py_core::row::{Layout, nullable_mask};
+use rowx_py_core::row::{ColumnFlag, Layout, nullable_mask};
 
 use crate::codec;
 use crate::errors::{CallError, PgError, to_py_err};
@@ -44,7 +44,7 @@ impl Pipeline {
         py: Python<'py>,
         sql: String,
         params: &Bound<'py, PyList>,
-        mask: Option<Vec<u8>>,
+        mask: Option<Vec<ColumnFlag>>,
         scalar: bool,
         limit_one: bool,
         arity: Option<usize>,

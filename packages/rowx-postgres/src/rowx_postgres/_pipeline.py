@@ -9,6 +9,7 @@ if TYPE_CHECKING:
 
     from rowx_core import Compiler, ShapeSpec
     from rowx_core._executor import StreamHandle
+    from rowx_core._rowplan import ColumnFlag
 
     from rowx_postgres._connection import Connection
     from rowx_postgres._core import Pipeline as PipelineImpl, RowShape
@@ -46,7 +47,7 @@ class Pipeline:
         self,
         sql: str,
         params: list[object],
-        mask: Sequence[int] | None,
+        mask: Sequence[ColumnFlag] | None,
         scalar: bool,  # ruff: ignore[boolean-type-hint-positional-argument]
         limit_one: bool,  # ruff: ignore[boolean-type-hint-positional-argument]
         arity: int | None,
