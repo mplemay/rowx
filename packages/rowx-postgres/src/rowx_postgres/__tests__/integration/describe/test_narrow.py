@@ -291,6 +291,27 @@ def test_user_operator_returning_a_number_disables_its_name(schema: str, argumen
     assert verdicts(schema, "SELECT id * 2 FROM users") == [EXPR]
 
 
+# an operation inside another one may use it, and the type of an inner operation is not known
+@pytest.mark.parametrize(
+    "sql",
+    ["SELECT (id + 1)::numeric + 1 FROM users", "SELECT (id + 1)::integer * 2 FROM users", "SELECT id + 1 FROM users"],
+)
+def test_user_operator_on_numbers_disables_its_name(schema: str, sql: LiteralString) -> None:
+    setup(
+        schema,
+        # plpgsql is not inlined, so the plan prints the operator
+        "CREATE FUNCTION lost(integer, integer) RETURNS text LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END'",
+        "CREATE OPERATOR + (LEFTARG = integer, RIGHTARG = integer, FUNCTION = lost)",
+    )
+    with psycopg.connect(schema, autocommit=True) as conn:
+        path = conn.execute("SELECT current_schema()").fetchone()
+        assert path is not None
+    dsn = schema.replace(path[0], f"{path[0]},pg_catalog")
+    assert run_describe(dsn, sql).columns[0].nullable
+    with psycopg.connect(dsn) as conn:
+        assert None in [row[0] for row in conn.execute(sql)]
+
+
 # an operator that cannot return a number, such as `hstore - text`, changes nothing
 def test_user_operator_returning_something_else_is_ignored(schema: str) -> None:
     setup(schema, "CREATE FUNCTION mood_math(mood, integer) RETURNS mood LANGUAGE sql STRICT AS 'SELECT $1'")
