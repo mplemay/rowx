@@ -10,6 +10,8 @@ from rowx_core.errors import InterfaceError
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+    from rowx_core._rowplan import ColumnFlag
+
 
 class FakeConn:
     def __init__(self, name: str) -> None:
@@ -20,7 +22,7 @@ class FakeConn:
         self,
         sql: str,
         params: list[object],
-        mask: Sequence[int] | None,
+        mask: Sequence[ColumnFlag] | None,
         scalar: bool,  # ruff: ignore[boolean-type-hint-positional-argument]
         arity: int | None,
         batch_size: int,
@@ -275,7 +277,7 @@ class NativePool:
         self,
         sql: str,
         params: list[object],  # ruff: ignore[unused-method-argument]
-        mask: Sequence[int] | None,  # ruff: ignore[unused-method-argument]
+        mask: Sequence[ColumnFlag] | None,  # ruff: ignore[unused-method-argument]
         scalar: bool,  # ruff: ignore[unused-method-argument, boolean-type-hint-positional-argument]
         limit_one: bool,  # ruff: ignore[unused-method-argument, boolean-type-hint-positional-argument]
         arity: int | None,  # ruff: ignore[unused-method-argument]
@@ -288,7 +290,7 @@ class NativePool:
         self,
         sql: str,
         params: list[object],  # ruff: ignore[unused-method-argument]
-        mask: Sequence[int] | None,  # ruff: ignore[unused-method-argument]
+        mask: Sequence[ColumnFlag] | None,  # ruff: ignore[unused-method-argument]
         scalar: bool,  # ruff: ignore[unused-method-argument, boolean-type-hint-positional-argument]
         arity: int | None,  # ruff: ignore[unused-method-argument]
         batch_size: int,  # ruff: ignore[unused-method-argument]

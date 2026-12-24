@@ -8,6 +8,9 @@ from rowx_core.errors import ConnectionBusyError, DatabaseError, InterfaceError
 from rowx_sqlite._checker import SQL_ERROR_HELP, SqliteCheckerSession
 from rowx_sqlite._services import open_checker
 
+from rowx.check.config import Config
+from rowx.check.runner import run_check
+
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
     from pathlib import Path
@@ -252,6 +255,46 @@ async def test_describe_types_a_compound_select_by_every_arm_not_the_first(tmp_p
         assert [(c.type_key, c.nullable) for c in alike.columns] == [("integer", False)]
     finally:
         await session.close()
+
+
+@pytest.mark.asyncio
+async def test_a_newtype_is_checked_as_its_base(tmp_path: Path) -> None:
+    database = tmp_path / "newtype.db"
+    with closing(sqlite3.connect(database)) as connection:
+        connection.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL)")
+    path = tmp_path / "site.py"
+    path.write_text(
+        "from typing import NewType\n"
+        "from rowx import query\n"
+        "UserId = NewType('UserId', int)\n"
+        'query[UserId](t"SELECT id FROM users")\n'
+        'query[UserId](t"SELECT name FROM users")\n'
+    )
+    result = await run_check(Config(root=tmp_path), [path], f"sqlite:///{database}", 1)
+    assert [(report.diagnostic.rule, report.diagnostic.span.line) for report in result.reports] == [
+        ("type-mismatch", 5)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_str_enum_is_refused(tmp_path: Path) -> None:
+    database = tmp_path / "enum.db"
+    with closing(sqlite3.connect(database)) as connection:
+        connection.execute("CREATE TABLE users (mood TEXT NOT NULL, any_mood NOT NULL)")
+    path = tmp_path / "site.py"
+    path.write_text(
+        "from enum import StrEnum\n"
+        "from rowx import query\n"
+        "class Mood(StrEnum):\n    SAD = 'sad'\n"
+        'query[Mood](t"SELECT mood FROM users")\n'
+        'query[Mood](t"SELECT any_mood FROM users")\n'
+    )
+    result = await run_check(Config(root=tmp_path), [path], f"sqlite:///{database}", 1)
+    assert [(report.diagnostic.rule, report.diagnostic.span.line) for report in result.reports] == [
+        ("type-mismatch", 5),
+        ("type-mismatch", 6),
+    ]
+    assert all("the database has no enum type" in report.diagnostic.message for report in result.reports)
 
 
 def test_the_checker_leaves_an_unchecked_script_alone(project: CheckProject) -> None:

@@ -125,3 +125,8 @@ def test_statement_timeout_applied(schema: str) -> None:
 def test_array_columns_carry_their_element_key(schema: str) -> None:
     d = run_describe(schema, "SELECT ARRAY[1] AS a, ARRAY['x']::text[] AS b, 1 AS c")
     assert [(c.type_key, c.element_key) for c in d.columns] == [("array", "int4"), ("array", "text"), ("int4", None)]
+
+
+def test_enum_columns_carry_their_labels(schema: str) -> None:
+    d = run_describe(schema, "SELECT c_mood, c_mood_array, c_citext, c_int4_matrix FROM all_types")
+    assert [c.enum_labels for c in d.columns] == [["sad", "ok", "happy"], ["sad", "ok", "happy"], None, None]

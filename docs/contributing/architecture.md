@@ -200,7 +200,6 @@ These items are not specified in the reference and are tracked by the issues bel
 - [#299](https://github.com/mplemay/rowx/issues/299) offline query cache
 - [#300](https://github.com/mplemay/rowx/issues/300) multi-statement execution and command tags
 - [#301](https://github.com/mplemay/rowx/issues/301) checker `--fix`
-- [#302](https://github.com/mplemay/rowx/issues/302) column type overrides and custom codecs
 - [#303](https://github.com/mplemay/rowx/issues/303) parser-based nullability narrowing
 - [#304](https://github.com/mplemay/rowx/issues/304) listen/notify, copy, client certificates, libpq env and
   free-threading
@@ -209,3 +208,6 @@ These items are not specified in the reference and are tracked by the issues bel
 - [#307](https://github.com/mplemay/rowx/issues/307) per-test SQL fixtures for `rowx.testing`
 
 Embedded Postgres is [#194](https://github.com/mplemay/rowx/issues/194).
+
+Column type overrides (`AS "col: T"`) and custom codecs were decided against, not deferred
+([#302](https://github.com/mplemay/rowx/issues/302)).
