@@ -332,6 +332,27 @@ def test_user_cast_to_a_number_disables_casts_of_arithmetic(private_schema: str)
         assert conn.execute(renamed).fetchall() == [(None,)]
 
 
+# a renamed column hides that the inner operation is on a date, which the user's operator can lose
+def test_user_operator_disables_its_name_inside_another_operation(private_schema: str) -> None:
+    setup(
+        private_schema,
+        "CREATE TABLE dated (id integer NOT NULL, day date NOT NULL)",
+        "INSERT INTO dated VALUES (1, '2026-01-01')",
+        "CREATE FUNCTION no_date(date, integer) RETURNS date LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END'",
+        "CREATE OPERATOR + (LEFTARG = date, RIGHTARG = integer, FUNCTION = no_date)",
+    )
+    with psycopg.connect(private_schema) as conn:
+        path = conn.execute("SELECT current_schema()").fetchone()
+        assert path is not None
+    dsn = private_schema.replace(path[0], f"{path[0]},pg_catalog")
+    renamed: LiteralString = "SELECT (id + 1) - id FROM dated AS a(day, id)"
+    assert verdicts(dsn, renamed)[0][0]
+    assert verdicts(dsn, "SELECT (id + 1) * 2 FROM users")[0][0]
+    assert verdicts(dsn, "SELECT id + 1, (id * 2) - 1 FROM users") == [EXPR] * 2
+    with psycopg.connect(dsn) as conn:
+        assert conn.execute(renamed).fetchall() == [(None,)]
+
+
 # an operator that cannot return a number, such as `hstore - text`, changes nothing
 def test_user_operator_returning_something_else_is_ignored(private_schema: str) -> None:
     setup(private_schema, "CREATE FUNCTION mood_math(mood, integer) RETURNS mood LANGUAGE sql STRICT AS 'SELECT $1'")

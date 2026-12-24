@@ -382,19 +382,17 @@ SELECT x.s, x.r, x.c, x.nn AND NOT EXISTS (SELECT 1 FROM x AS y WHERE y.oid OPER
 // The plan prints operators by bare name, so every operator that shares the name is judged, and neither answer
 // depends on the `search_path`. A comparison is trusted only when all are strict. Arithmetic is not trusted when an
 // operator outside `pg_catalog` of that name can return a number (a number, a domain or a pseudo-type), because the
-// types of its operands cannot be told from their names, or when it can take only numbers, because it may then be the
-// operator of an operation inside another one, whose own type is not known. For the same reason the last column is
-// whether only `pg_catalog` has functions that cast to a number.
+// types of its operands cannot be told from their names. An operation inside another one, or under a cast, has a type
+// that is not known either, so there no operator outside `pg_catalog` may share the name, whatever it takes and
+// returns, and no function outside `pg_catalog` may cast to a number.
 const OPERATORS_SQL: &str = "\
 WITH n AS MATERIALIZED (SELECT t.oid FROM pg_catalog.pg_type t \
     WHERE t.typtype OPERATOR(pg_catalog.=) ANY (ARRAY['d', 'p']::pg_catalog.\"char\"[]) \
     OR t.oid OPERATOR(pg_catalog.=) ANY (ARRAY[20, 21, 23, 700, 701, 1700]::pg_catalog.oid[])) \
 SELECT o.oprname::pg_catalog.text, pg_catalog.bool_and(p.proisstrict), \
-    pg_catalog.bool_and(o.oprnamespace OPERATOR(pg_catalog.=) 'pg_catalog'::pg_catalog.regnamespace OR NOT ( \
-        o.oprresult OPERATOR(pg_catalog.=) ANY (SELECT n.oid FROM n) \
-        OR (o.oprright OPERATOR(pg_catalog.=) ANY (SELECT n.oid FROM n) \
-            AND (o.oprleft OPERATOR(pg_catalog.=) 0::pg_catalog.oid \
-                OR o.oprleft OPERATOR(pg_catalog.=) ANY (SELECT n.oid FROM n))))), \
+    pg_catalog.bool_and(o.oprnamespace OPERATOR(pg_catalog.=) 'pg_catalog'::pg_catalog.regnamespace \
+        OR NOT o.oprresult OPERATOR(pg_catalog.=) ANY (SELECT n.oid FROM n)), \
+    pg_catalog.bool_and(o.oprnamespace OPERATOR(pg_catalog.=) 'pg_catalog'::pg_catalog.regnamespace), \
     NOT EXISTS (SELECT 1 FROM pg_catalog.pg_cast c JOIN pg_catalog.pg_proc f ON f.oid OPERATOR(pg_catalog.=) c.castfunc \
         WHERE f.pronamespace OPERATOR(pg_catalog.<>) 'pg_catalog'::pg_catalog.regnamespace \
         AND c.casttarget OPERATOR(pg_catalog.=) ANY (SELECT n.oid FROM n)) \
@@ -447,10 +445,15 @@ async fn read_narrowing_catalog(
         if row.try_get(1)? && explain::COMPARISON_OPERATORS.contains(&name.as_str()) {
             catalog.strict.insert(name.clone());
         }
-        if row.try_get(2)? && explain::ARITHMETIC_OPERATORS.contains(&name.as_str()) {
-            catalog.arithmetic.insert(name);
+        if explain::ARITHMETIC_OPERATORS.contains(&name.as_str()) {
+            if row.try_get(3)? {
+                catalog.nested.insert(name.clone());
+            }
+            if row.try_get(2)? {
+                catalog.arithmetic.insert(name);
+            }
         }
-        catalog.casts = row.try_get(3)?;
+        catalog.casts = row.try_get(4)?;
     }
     Ok(catalog)
 }

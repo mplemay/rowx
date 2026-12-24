@@ -84,6 +84,8 @@ pub struct Catalog {
     pub strict: HashSet<String>,
     // the arithmetic operators that only `pg_catalog` defines for numbers
     pub arithmetic: HashSet<String>,
+    // the arithmetic operators that only `pg_catalog` defines at all, for an operation whose type is not known
+    pub nested: HashSet<String>,
     // no user-defined function casts to a number
     pub casts: bool,
     // no user-defined function shadows a whitelisted name
@@ -402,9 +404,9 @@ impl Arithmetic<'_> {
             && self.catalog.columns.get(&origin).is_some_and(|c| c.numeric)
     }
 
-    fn operation(&self, text: &str) -> bool {
+    fn operation(&self, text: &str, trusted: &HashSet<String>) -> bool {
         split_operator(text, &ARITHMETIC_OPERATORS).is_some_and(|(left, operator, right)| {
-            self.catalog.arithmetic.contains(operator) && self.operand(left) && self.operand(right)
+            trusted.contains(operator) && self.operand(left) && self.operand(right)
         })
     }
 
@@ -438,7 +440,7 @@ impl Arithmetic<'_> {
         !is_marked(text, text, self.marked)
             && ((text.starts_with("count(")
                 && is_not_null(text, self.catalog.functions, self.marked))
-                || self.operation(text))
+                || self.operation(text, &self.catalog.nested))
     }
 
     fn operand(&self, text: &str) -> bool {
@@ -462,7 +464,7 @@ impl Arithmetic<'_> {
         while let Some(next) = unwrap_parens(inner) {
             inner = next;
         }
-        !is_marked(text, inner, self.marked) && self.operation(inner)
+        !is_marked(text, inner, self.marked) && self.operation(inner, &self.catalog.arithmetic)
     }
 }
 
@@ -571,6 +573,7 @@ mod tests {
             .into(),
             strict: ["=", ">", "<"].map(str::to_owned).into(),
             arithmetic: ["+", "-", "*", "/", "%"].map(str::to_owned).into(),
+            nested: ["+", "-", "*", "/", "%"].map(str::to_owned).into(),
             casts: true,
             functions: true,
         }
