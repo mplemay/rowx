@@ -185,20 +185,20 @@ def test_view_arithmetic_over_a_condition(schema: str) -> None:
 
 
 # every operator of the name has to be strict, whichever schema holds it and whatever the path says
-def test_non_strict_operator_disables_its_name(schema: str) -> None:
+def test_non_strict_operator_disables_its_name(private_schema: str) -> None:
     setup(
-        schema,
+        private_schema,
         "CREATE FUNCTION mood_is(mood, integer) RETURNS boolean LANGUAGE sql CALLED ON NULL INPUT AS 'SELECT true'",
     )
-    with psycopg.connect(schema, autocommit=True) as conn:
+    with psycopg.connect(private_schema, autocommit=True) as conn:
         conn.execute("CREATE OPERATOR < (LEFTARG = mood, RIGHTARG = integer, FUNCTION = mood_is)")
-    assert verdicts(schema, f"{USERS}email < 'a'") == [(True, "NullableColumn")]
-    assert verdicts(schema, f"{USERS}email > 'a'") == [SCAN]
+    assert verdicts(private_schema, f"{USERS}email < 'a'") == [(True, "NullableColumn")]
+    assert verdicts(private_schema, f"{USERS}email > 'a'") == [SCAN]
 
 
-def test_implicit_cast_does_not_narrow(schema: str) -> None:
+def test_implicit_cast_does_not_narrow(private_schema: str) -> None:
     setup(
-        schema,
+        private_schema,
         "CREATE TYPE flag AS ENUM ('on')",
         "CREATE TABLE flags (f flag)",
         (
@@ -208,7 +208,7 @@ def test_implicit_cast_does_not_narrow(schema: str) -> None:
         "CREATE CAST (flag AS integer) WITH FUNCTION flag_int(flag) AS IMPLICIT",
         "INSERT INTO flags VALUES (NULL)",
     )
-    assert verdicts(schema, "SELECT f FROM flags WHERE f = 0") == [(True, "NullableColumn")]
+    assert verdicts(private_schema, "SELECT f FROM flags WHERE f = 0") == [(True, "NullableColumn")]
 
 
 def test_domain_parameter_does_not_narrow(schema: str) -> None:
@@ -279,16 +279,16 @@ def test_arithmetic_stays_nullable_when_unproven(schema: str, sql: str) -> None:
     ("arguments", "result"),
     [("mood, integer", "integer"), ("anyelement, anyelement", "bigint"), ("mood, mood", "numeric")],
 )
-def test_user_operator_returning_a_number_disables_its_name(schema: str, arguments: str, result: str) -> None:
-    setup(schema)
+def test_user_operator_returning_a_number_disables_its_name(private_schema: str, arguments: str, result: str) -> None:
+    setup(private_schema)
     left, right = arguments.split(", ")
-    with psycopg.connect(schema, autocommit=True) as conn:
+    with psycopg.connect(private_schema, autocommit=True) as conn:
         conn.execute(
             f"CREATE FUNCTION odd_math({arguments}) RETURNS {result} LANGUAGE sql STRICT AS 'SELECT 1'".encode()
         )
         conn.execute(f"CREATE OPERATOR + (LEFTARG = {left}, RIGHTARG = {right}, FUNCTION = odd_math)".encode())
-    assert verdicts(schema, "SELECT id + 2 FROM users")[0][0]
-    assert verdicts(schema, "SELECT id * 2 FROM users") == [EXPR]
+    assert verdicts(private_schema, "SELECT id + 2 FROM users")[0][0]
+    assert verdicts(private_schema, "SELECT id * 2 FROM users") == [EXPR]
 
 
 # an operation inside another one may use it, and the type of an inner operation is not known
@@ -296,48 +296,69 @@ def test_user_operator_returning_a_number_disables_its_name(schema: str, argumen
     "sql",
     ["SELECT (id + 1)::numeric + 1 FROM users", "SELECT (id + 1)::integer * 2 FROM users", "SELECT id + 1 FROM users"],
 )
-def test_user_operator_on_numbers_disables_its_name(schema: str, sql: LiteralString) -> None:
+def test_user_operator_on_numbers_disables_its_name(private_schema: str, sql: LiteralString) -> None:
     setup(
-        schema,
+        private_schema,
         # plpgsql is not inlined, so the plan prints the operator
         "CREATE FUNCTION lost(integer, integer) RETURNS text LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END'",
         "CREATE OPERATOR + (LEFTARG = integer, RIGHTARG = integer, FUNCTION = lost)",
     )
-    with psycopg.connect(schema, autocommit=True) as conn:
+    with psycopg.connect(private_schema, autocommit=True) as conn:
         path = conn.execute("SELECT current_schema()").fetchone()
         assert path is not None
-    dsn = schema.replace(path[0], f"{path[0]},pg_catalog")
+    dsn = private_schema.replace(path[0], f"{path[0]},pg_catalog")
     assert run_describe(dsn, sql).columns[0].nullable
     with psycopg.connect(dsn) as conn:
         assert None in [row[0] for row in conn.execute(sql)]
 
 
 # a renamed column hides the type of the operation, so the cast may be the user's, which can lose the value
-def test_user_cast_to_a_number_disables_casts_of_arithmetic(schema: str) -> None:
+def test_user_cast_to_a_number_disables_casts_of_arithmetic(private_schema: str) -> None:
     setup(
-        schema,
+        private_schema,
         "CREATE TABLE dated (id integer NOT NULL, day date NOT NULL)",
         "INSERT INTO dated VALUES (1, '2026-01-01')",
         "CREATE FUNCTION no_number(date) RETURNS numeric LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END'",
     )
     sql: LiteralString = "SELECT (id + 1)::numeric + 1 FROM users"
-    assert verdicts(schema, sql) == [EXPR]
-    with psycopg.connect(schema, autocommit=True) as conn:
+    assert verdicts(private_schema, sql) == [EXPR]
+    with psycopg.connect(private_schema, autocommit=True) as conn:
         conn.execute("CREATE CAST (date AS numeric) WITH FUNCTION no_number(date)")
     renamed: LiteralString = "SELECT (id + 1)::numeric + 1 FROM dated AS a(day, id)"
-    assert verdicts(schema, renamed)[0][0]
-    assert verdicts(schema, sql)[0][0]
-    assert verdicts(schema, "SELECT id + 1 FROM users") == [EXPR]
-    with psycopg.connect(schema) as conn:
+    assert verdicts(private_schema, renamed)[0][0]
+    assert verdicts(private_schema, sql)[0][0]
+    assert verdicts(private_schema, "SELECT id + 1 FROM users") == [EXPR]
+    with psycopg.connect(private_schema) as conn:
+        assert conn.execute(renamed).fetchall() == [(None,)]
+
+
+# a renamed column hides that the inner operation is on a date, which the user's operator can lose
+def test_user_operator_disables_its_name_inside_another_operation(private_schema: str) -> None:
+    setup(
+        private_schema,
+        "CREATE TABLE dated (id integer NOT NULL, day date NOT NULL)",
+        "INSERT INTO dated VALUES (1, '2026-01-01')",
+        "CREATE FUNCTION no_date(date, integer) RETURNS date LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END'",
+        "CREATE OPERATOR + (LEFTARG = date, RIGHTARG = integer, FUNCTION = no_date)",
+    )
+    with psycopg.connect(private_schema) as conn:
+        path = conn.execute("SELECT current_schema()").fetchone()
+        assert path is not None
+    dsn = private_schema.replace(path[0], f"{path[0]},pg_catalog")
+    renamed: LiteralString = "SELECT (id + 1) - id FROM dated AS a(day, id)"
+    assert verdicts(dsn, renamed)[0][0]
+    assert verdicts(dsn, "SELECT (id + 1) * 2 FROM users")[0][0]
+    assert verdicts(dsn, "SELECT id + 1, (id * 2) - 1 FROM users") == [EXPR] * 2
+    with psycopg.connect(dsn) as conn:
         assert conn.execute(renamed).fetchall() == [(None,)]
 
 
 # an operator that cannot return a number, such as `hstore - text`, changes nothing
-def test_user_operator_returning_something_else_is_ignored(schema: str) -> None:
-    setup(schema, "CREATE FUNCTION mood_math(mood, integer) RETURNS mood LANGUAGE sql STRICT AS 'SELECT $1'")
-    with psycopg.connect(schema, autocommit=True) as conn:
+def test_user_operator_returning_something_else_is_ignored(private_schema: str) -> None:
+    setup(private_schema, "CREATE FUNCTION mood_math(mood, integer) RETURNS mood LANGUAGE sql STRICT AS 'SELECT $1'")
+    with psycopg.connect(private_schema, autocommit=True) as conn:
         conn.execute("CREATE OPERATOR + (LEFTARG = mood, RIGHTARG = integer, FUNCTION = mood_math)")
-    assert verdicts(schema, "SELECT id + 2, id - 2 FROM users") == [EXPR] * 2
+    assert verdicts(private_schema, "SELECT id + 2, id - 2 FROM users") == [EXPR] * 2
 
 
 # the plan prints the names of a column alias list, which the statement, a view or an inlined function may hold

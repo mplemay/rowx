@@ -2,6 +2,7 @@ import gc
 import os
 import secrets
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Final
 
@@ -199,9 +200,8 @@ def _with_search_path(dsn: str, schema: str) -> str:
     return make_conninfo(dsn, options=f"-c search_path={schema}")
 
 
-@pytest.fixture
-def schema() -> Iterator[str]:
-    admin_dsn = _require_dsn()
+@contextmanager
+def _test_schema(admin_dsn: str) -> Generator[str]:
     name = f"t_{secrets.token_hex(8)}"
     # the admin connection closes before the yield, because an embedded database serves one session at a time
     with psycopg.connect(admin_dsn, autocommit=True) as conn:
@@ -221,6 +221,32 @@ def schema() -> Iterator[str]:
     finally:
         with psycopg.connect(admin_dsn, autocommit=True) as conn:
             conn.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(name)))
+
+
+@pytest.fixture
+def schema() -> Iterator[str]:
+    with _test_schema(_require_dsn()) as dsn:
+        yield dsn
+
+
+# `schema` in a database of its own, for a test whose operators or casts would change what the tests on another worker
+# prove. Each worker has its own embedded instance already
+@pytest.fixture
+def private_schema(request: pytest.FixtureRequest) -> Iterator[str]:
+    server = _require_dsn()
+    if EMBEDDED_DATABASE_KEY in request.config.stash:
+        with _test_schema(server) as dsn:
+            yield dsn
+        return
+    name = f"rowx_private_{secrets.token_hex(6)}"
+    with psycopg.connect(server, autocommit=True) as admin:
+        admin.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
+    try:
+        with _test_schema(make_conninfo(server, dbname=name)) as dsn:
+            yield dsn
+    finally:
+        with psycopg.connect(server, autocommit=True) as admin:
+            admin.execute(sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(sql.Identifier(name)))
 
 
 # a schema holding one example's tables, on the server `ROWX_TEST_DSN` names
