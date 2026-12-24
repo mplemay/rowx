@@ -1,12 +1,15 @@
 pub mod admin;
 pub mod cancel;
+pub mod client_cert;
 pub mod conn;
 pub mod describe;
 pub mod dsn;
 pub mod error;
 pub mod exec;
 pub mod explain;
+pub mod libpq_env;
 pub mod migrate;
+pub mod pgpass;
 pub mod pool;
 pub mod redact;
 pub mod stmt_cache;

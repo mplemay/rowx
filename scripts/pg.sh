@@ -25,12 +25,15 @@ case "$cmd" in
     if ((ssl)); then
       "$root/scripts/gen-certs.sh"
       certs="$root/.rowx-certs"
+      # ssl_ca_file makes the server ask for a client certificate; clients without one still log in by password
       # postgres refuses a key it does not own, and a read-only host mount keeps the host owner
       args+=(-v "$certs:/certs-src:ro" --entrypoint bash)
       pg_args=(-c "install -m 600 -o postgres -g postgres /certs-src/server.key /var/lib/postgresql/server.key \
       && install -m 644 -o postgres -g postgres /certs-src/server.crt /var/lib/postgresql/server.crt \
+      && install -m 644 -o postgres -g postgres /certs-src/ca.crt /var/lib/postgresql/client-ca.crt \
       && exec docker-entrypoint.sh postgres -c max_connections=200 -c ssl=on \
-        -c ssl_cert_file=/var/lib/postgresql/server.crt -c ssl_key_file=/var/lib/postgresql/server.key")
+        -c ssl_cert_file=/var/lib/postgresql/server.crt -c ssl_key_file=/var/lib/postgresql/server.key \
+        -c ssl_ca_file=/var/lib/postgresql/client-ca.crt")
       id="$(docker run "${args[@]}" postgres:18 "${pg_args[@]}")"
     else
       id="$(docker run "${args[@]}" postgres:18 "${pg_args[@]}")"

@@ -18,6 +18,8 @@ tokio = { workspace = true, features = ["io-util", "net"] }
 tokio-postgres = "0.7"
 tokio-postgres-rustls = { version = "0.14", features = ["ring"] }
 webpki-roots = "1"
+# the user name tokio-postgres logs in as, which the password file is matched against
+whoami = "2"
 
 [dev-dependencies]
 rowx-core.workspace = true
