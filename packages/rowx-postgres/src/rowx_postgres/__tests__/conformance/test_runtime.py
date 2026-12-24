@@ -199,3 +199,17 @@ def test_module_cases(
     finally:
         for filename in files:
             sys.modules.pop(filename.removesuffix(".py"), None)
+
+
+@pytest.mark.db
+def test_a_newtype_row_keeps_the_value_the_driver_built(schema: str, evaluate: Evaluate) -> None:
+    source = "UserId = NewType('UserId', int)\n@dataclass\nclass T:\n    id: UserId\n    ids: list[UserId]\n    no: UserId | None"
+    t = evaluate(source)
+
+    async def body() -> object:
+        async with await connect(schema) as conn:
+            return await query[t](t"SELECT 1 AS id, ARRAY[2, 3]::int[] AS ids, NULL::int AS no").one(conn)  # ty: ignore[invalid-type-form]
+
+    row = asyncio.run(body())
+    assert (row.id, row.ids, row.no) == (1, [2, 3], None)  # ty: ignore[missing-attribute]
+    assert type(row.id) is int  # ty: ignore[missing-attribute]

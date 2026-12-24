@@ -3,7 +3,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Final, Literal, cast
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
     from rowx_core.backend import CheckerBackend
 
@@ -155,7 +155,15 @@ def _type_params_scope(
 
 
 class ParamInference:
-    def __init__(self, tree: ast.Module, backend: CheckerBackend | None = None, dsn: str | None = None) -> None:
+    # `newtype_base` names the class under a module-level `NewType`, which may be defined in another module
+    def __init__(
+        self,
+        tree: ast.Module,
+        backend: CheckerBackend | None = None,
+        dsn: str | None = None,
+        newtype_base: Callable[[ast.expr], str | None] | None = None,
+    ) -> None:
+        self._newtype_base = newtype_base
         self._backend = backend
         self._dsn = dsn
         self._classes: dict[str, ParamName] | None = None
@@ -341,8 +349,25 @@ class ParamInference:
             case ast.Name() | ast.Attribute():
                 qualified = self._qualify(node, scope)
                 name = None if qualified is None else self._param_name(qualified)
+                if name is None:
+                    name = self._newtype_name(node, scope)
                 return None if name is None else ParamType(name)
         return None
+
+    def _newtype_name(self, node: ast.expr, scope: _Scope) -> ParamName | None:
+        parts = _dotted(node)
+        if self._newtype_base is None or parts is None or parts[0] in self._declared:
+            return None
+        # only module-level names are followed, so one bound in a function or class, or more than once, is unknown
+        match scope.lookup(parts[0]):
+            case None:
+                pass
+            case [binding] if binding.scope is self._module and binding.kind in {"assign", "import"}:
+                pass
+            case _:
+                return None
+        base = self._newtype_base(node)
+        return None if base is None else self._param_name(base)
 
     def _selected(self) -> CheckerBackend | None:
         if self._backend is not None:
@@ -438,5 +463,8 @@ class ParamInference:
             case ast.Call(func=func):
                 qualified = self._qualify(func, scope)
                 name = None if qualified is None else self._call_name(qualified)
+                if name is None:
+                    # a `NewType` call returns its argument, typed as the `NewType`
+                    name = self._newtype_name(func, scope)
                 return None if name is None else ParamType(name)
         return self._literal_type(node, scope)

@@ -1310,3 +1310,21 @@ def test_a_generic_alias_chain_is_followed_to_the_depth_limit_and_no_further() -
     assert row_plan(namespace[f"A{MAX_ALIAS_DEPTH - 1}"][int]).arity == 2  # ty: ignore[not-subscriptable]
     with pytest.raises(InterfaceError, match=f"alias chain deeper than {MAX_ALIAS_DEPTH}"):
         row_plan(namespace[f"A{MAX_ALIAS_DEPTH}"][int])  # ty: ignore[not-subscriptable]
+
+
+def test_a_newtype_has_the_plan_of_its_base(evaluate: Evaluate) -> None:
+    source = (
+        "from typing import NewType\nN = NewType('N', int)\nM = NewType('M', Interval)\nT = tuple[N | None, list[M]]"
+    )
+    assert row_plan(evaluate(source)) == row_plan(evaluate("T = tuple[int | None, list[Interval]]"))
+
+
+def test_a_newtype_keeps_the_flags_of_a_value_class(evaluate: Evaluate) -> None:
+    source = "from typing import NewType\nM = NewType('M', Interval)\nT = list[M]"
+    assert row_plan(evaluate(source)).class_flags == (2,)
+
+
+def test_a_newtype_over_an_unsupported_type_is_named(evaluate: Evaluate) -> None:
+    source = "from typing import NewType\nTags = NewType('Tags', list[int])\nT = Tags"
+    with pytest.raises(InterfaceError, match=re.escape("`NewType` `Tags` is over `list[int]`")):
+        row_plan(evaluate(source))

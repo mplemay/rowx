@@ -18,7 +18,7 @@ import uuid
 from dataclasses import KW_ONLY, InitVar, dataclass, field
 from pydantic import AliasChoices, BaseModel, ConfigDict, AnyUrl, Field, PositiveInt, RootModel, SecretStr, model_validator
 from rowx_postgres import Box, Circle, Cube, Interval, Line, LineSegment, Money, Path, Point, Polygon, Range
-from typing import Annotated, Any, ClassVar, Literal, NamedTuple, NotRequired, Optional, Protocol, ReadOnly, Required, TypeVar, TypedDict, Union
+from typing import Annotated, Any, ClassVar, Literal, NamedTuple, NewType, NotRequired, Optional, Protocol, ReadOnly, Required, TypeVar, TypedDict, Union
 """
 
 NONE: Final[Plan] = ("none", 0, ())
@@ -1190,10 +1190,66 @@ TYPE_VARIABLE_ROWS: Final[list[Row]] = [
 ]
 ROWS.extend(TYPE_VARIABLE_ROWS)
 
+USER_ID: Final[str] = "UserId = NewType('UserId', int)\n"
+
+
+# `count` `NewType`s, each over the one before it
+def newtype_chain(count: int) -> str:
+    lines = ["N0 = NewType('N0', int)", *(f"N{i} = NewType('N{i}', N{i - 1})" for i in range(1, count))]
+    return "\n".join([*lines, f"T = N{count - 1}"])
+
+
+NEWTYPE_ROWS: Final[list[Row]] = [
+    (USER_ID + "T = UserId", ("scalar", 1, (False,)), "ok"),
+    (USER_ID + "T = UserId | None", ("scalar", 1, (True,)), "ok"),
+    (USER_ID + "T = Optional[Annotated[UserId, 1]]", ("scalar", 1, (True,)), "ok"),
+    (USER_ID + "T = tuple[UserId, list[UserId | None]]", ("tuple", 2, (False, False)), "ok"),
+    (USER_ID + "type A = UserId\nT = tuple[A, A | None]", ("tuple", 2, (False, True)), "ok"),
+    (USER_ID + "OrderId = NewType('OrderId', UserId)\nT = OrderId", ("scalar", 1, (False,)), "ok"),
+    ("E = typing_extensions.NewType('E', str)\nT = E", ("scalar", 1, (False,)), "ok"),
+    ("P = typing.NewType('P', Money)\nT = tuple[P, P | None]", ("tuple", 2, (False, True)), "ok"),
+    ("R = NewType('R', Range[int])\nT = R", ("scalar", 1, (False,)), "ok"),
+    ("H = NewType('H', dict[str, str | None])\nT = H | None", ("scalar", 1, (True,)), "ok"),
+    (USER_ID + "T = list[UserId] | list[UserId] | None", ("scalar", 1, (True,)), "ok"),
+    (USER_ID + "T = list[UserId] | list[int]", "InterfaceError", "invalid-row-type"),
+    (USER_ID + "T = list[list[UserId]] | list[list[int]]", "InterfaceError", "invalid-row-type"),
+    (USER_ID + "T = Range[UserId] | Range[int]", "InterfaceError", "invalid-row-type"),
+    (USER_ID + "T = tuple[UserId] | tuple[int]", "InterfaceError", "invalid-row-type"),
+    ("S = NewType('S', str)\nT = dict[S, str | None]", ("scalar", 1, (False,)), "ok"),
+    ("S = NewType('S', str)\nT = dict[S, str | None] | dict[str, str | None]", "InterfaceError", "invalid-row-type"),
+    ("S = NewType('S', str)\nT = dict[S, str | None] | dict[str, S | None]", "InterfaceError", "invalid-row-type"),
+    (newtype_chain(16), ("scalar", 1, (False,)), "ok"),
+    (newtype_chain(17), "InterfaceError", "unresolved-row-type"),
+    (
+        USER_ID + "@dataclass\nclass T:\n    a: UserId\n    b: UserId | None\n    c: Annotated[list[UserId], 1]",
+        keyword(f("a"), f("b", nullable=True), f("c")),
+        "ok",
+    ),
+    (USER_ID + "class T(NamedTuple):\n    a: UserId", positional(f("a")), "ok"),
+    (USER_ID + "class T(TypedDict):\n    a: NotRequired[UserId]", dict_form(f("a", required=False)), "ok"),
+    (USER_ID + "class T(BaseModel):\n    a: UserId", validator(f("a")), "ok"),
+    (USER_ID + "@pydantic.dataclasses.dataclass\nclass T:\n    a: UserId", validator(f("a")), "ok"),
+    (USER_ID + "type Row[X] = tuple[X, str]\nT = Row[UserId]", ("tuple", 2, (False, False)), "ok"),
+    (USER_ID + "OrderId = NewType('OrderId', int)\nT = UserId | OrderId", "InterfaceError", REJECTED),
+    (USER_ID + "T = UserId | int", "InterfaceError", REJECTED),
+    ("@dataclass\nclass U:\n    id: int\nN = NewType('N', U)\nT = N", "InterfaceError", REJECTED),
+    ("N = NewType('N', Literal[1])\nT = N", "InterfaceError", REJECTED),
+    ("N = NewType('N', list[int])\nT = N", "InterfaceError", REJECTED),
+    ("N = NewType('N', tuple[int, str])\nT = N", "InterfaceError", REJECTED),
+    ("N = NewType('N', int | None)\nT = N", "InterfaceError", REJECTED),
+    ("N = NewType('N', Any)\nT = N", "InterfaceError", REJECTED),
+    ("N = NewType('N', None)\nT = N", "InterfaceError", REJECTED),
+    ("N = NewType('N', 'int')\nT = N", "InterfaceError", REJECTED),
+    ("N = NewType('N', 'int')\n@dataclass\nclass T:\n    a: N", "InterfaceError", REJECTED),
+    ("N = NewType('N', ipaddress.IPv4Interface)\nT = N | ipaddress.IPv6Interface", "InterfaceError", REJECTED),
+]
+ROWS.extend(NEWTYPE_ROWS)
+
 # the `type_name` of a generic row, which both sides show the same way: `Optional[X]` and `Union[X, None]` as `X | None`,
 # `Annotated` as its type, a plain alias as its target, a type alias by its name and a type variable by its name
 TYPE_NAME_ROWS: Final[list[tuple[str, str]]] = [
     (CRATE + "T = Crate[int]", "Crate[int]"),
+    (CRATE + USER_ID + "T = Crate[UserId | None]", "Crate[UserId | None]"),
     (CRATE + "T = Crate[Optional[int]]", "Crate[int | None]"),
     (CRATE + "T = Crate[Union[int, None]]", "Crate[int | None]"),
     (CRATE + "T = Crate[Union[None, int]]", "Crate[None | int]"),

@@ -41,6 +41,33 @@ At runtime the number of columns must equal the arity of `T` (otherwise `RowShap
 position raises `RowShapeError` naming the column. A named row type is matched by name instead of arity alone.
 `rowx check` finds both statically. See [types.md](../types.md) for what each Postgres type decodes to.
 
+## NewType
+
+A `NewType` over one of the leaf types above, or over another such `NewType`, works wherever its base does, such as
+`UserId | None`, `list[UserId]` and a field of a row class. It is checked as its base, and the value is what the base
+decodes to, so there is nothing to convert. A `NewType` over anything else, such as a row class, `list[int]` or a
+`Literal`, is rejected. A parameter annotated with a `NewType` is checked as its base too.
+
+```python test
+import asyncio
+from typing import NewType
+
+from rowx.postgres import connect
+from rowx import query
+
+UserId = NewType("UserId", int)
+
+
+async def main() -> None:
+    async with await connect(DSN) as conn:
+        wanted = UserId(1)
+        found = await query[UserId](t"SELECT id FROM users WHERE id = {wanted}").one(conn)
+        assert found == wanted
+
+
+asyncio.run(main())
+```
+
 ## Named row types
 
 `T` can also be a class. Each result column is mapped to a field, and each row is built through the class's

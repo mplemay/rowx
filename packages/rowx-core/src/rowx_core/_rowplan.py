@@ -16,6 +16,7 @@ from typing import (
     ForwardRef,
     Generic,
     Literal,
+    NewType,
     NotRequired,
     ParamSpec,
     Protocol,
@@ -160,7 +161,7 @@ def _alias_value(t: TypeAliasType) -> object:
 def _type_text(t: object) -> str:
     if t is None or t is type(None) or t is Ellipsis:
         return "..." if t is Ellipsis else "None"
-    if isinstance(t, type | TypeAliasType | TypeVar):
+    if isinstance(t, type | TypeAliasType | TypeVar | NewType):
         return t.__name__
     origin, args = get_origin(t), get_args(t)
     if origin is Annotated:
@@ -214,18 +215,36 @@ def _expand(alias: TypeAliasType, t: object, args: tuple[object, ...]) -> object
     return _subst(_alias_value(alias), mapping)
 
 
-# `t` with its aliases and `Annotated` layers removed, and how many hops that took; a generic alias is substituted
-# through its own parameters, never `__value__[args]`
+# a `NewType` is its base at runtime, so only a leaf can be under one: the value of anything else would be built as
+# that base, which the name doesn't say
+def _is_newtype_base(t: object) -> bool:
+    origin = get_origin(t)
+    if origin is dict:
+        return _is_hstore(t)
+    if _is_subscripted_value(origin):
+        return True
+    return origin is None and isinstance(t, type) and _is_value_leaf(t)
+
+
+# `t` with its aliases, `Annotated` and `NewType` layers removed, and how many hops that took; a generic alias is
+# substituted through its own parameters, never `__value__[args]`
 def _unwrap_hops(t: object) -> tuple[object, int]:
+    newtype: NewType | None = None
     for hops in range(MAX_ALIAS_DEPTH + 1):
         origin = get_origin(t)
         if origin is Annotated:
             t = get_args(t)[0]
+        elif isinstance(t, NewType):
+            newtype = newtype or t
+            t = t.__supertype__
         elif isinstance(t, TypeAliasType):
             t = _expand(t, t, ())
         elif isinstance(origin, TypeAliasType):
             t = _expand(origin, t, get_args(t))
         else:
+            if newtype is not None and not _is_newtype_base(t):
+                why = f"`NewType` `{newtype.__name__}` is over `{_type_text(t)}`, which is not a supported leaf"
+                raise _reject(newtype, why)
             return t, hops
     msg = f"alias chain deeper than {MAX_ALIAS_DEPTH}"
     raise _reject(t, msg)
