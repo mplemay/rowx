@@ -383,3 +383,58 @@ def test_pruned_partitions_do_not_prove_a_set_operation(schema: str) -> None:
     setup(schema)
     sql = "SELECT e FROM parted WHERE k = ANY (ARRAY[1, $1]) UNION ALL SELECT e FROM parted_1"
     assert verdicts(schema, sql)[0][0]
+
+
+UNION: Final[LiteralString] = "(SELECT count(*) AS n FROM users UNION ALL SELECT NULL::bigint) s"
+POSITIVE: Final[LiteralString] = "(SELECT n FROM nums WHERE n > 0 UNION ALL SELECT NULL::integer) s"
+
+
+# the plan prints the first branch's expression above a set operation, which says nothing about the other branches
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT n + 1, row_number() OVER () FROM <union>",
+        "SELECT n, row_number() OVER () FROM <union>",
+        "SELECT coalesce(n, NULL), row_number() OVER () FROM <union>",
+        "SELECT n::integer + 1 FROM <union>",
+        "SELECT -n + 1 FROM <union>",
+        "SELECT n + 1, sum(n) OVER () FROM <union>",
+        "SELECT n + 1, k FROM <union> CROSS JOIN generate_series(1, 2) k",
+        "SELECT n + 1 FROM <union> ORDER BY n LIMIT 5",
+        "SELECT n + 1 FROM <union> GROUP BY n",
+        "SELECT n, sum(n) FROM <union> GROUP BY n",
+        "SELECT DISTINCT n + 1 FROM <union>",
+        "SELECT n + 1, generate_series(1, 2) FROM <union>",
+        "SELECT n + (SELECT 1) FROM <union>",
+        "SELECT n + 1 FROM <positive>",
+        "SELECT n + 1, row_number() OVER () FROM <positive>",
+        "SELECT n, row_number() OVER () FROM <positive>",
+        "SELECT n, row_number() OVER () FROM (SELECT 1 AS n UNION ALL SELECT NULL::integer) s",
+        "SELECT n + 1 FROM (SELECT id AS n FROM users UNION ALL SELECT NULL::integer) s",
+        "SELECT n + 1 FROM (SELECT id + 1 AS n FROM users UNION ALL SELECT NULL::integer) s",
+        "SELECT n + 1 FROM (SELECT count(*) AS n FROM users UNION SELECT NULL::bigint) s",
+        "SELECT n + 1 FROM (SELECT count(*) + 1 AS n FROM users UNION ALL SELECT NULL::bigint) s",
+    ],
+)
+def test_a_value_of_a_set_operation_is_not_proven_by_its_first_branch(schema: str, sql: LiteralString) -> None:
+    sql = sql.replace("<union>", UNION).replace("<positive>", POSITIVE)
+    setup(schema, "INSERT INTO nums (id, n) VALUES (1, 1)")
+    assert run_describe(schema, sql).columns[0].nullable
+    with psycopg.connect(schema) as conn:
+        assert None in [row[0] for row in conn.execute(sql)]
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT count(*) FROM <union>",
+        "SELECT coalesce(sum(n), 0) FROM <union>",
+        "SELECT row_number() OVER () FROM <union>",
+        "SELECT coalesce(sum(n), 0) FROM (SELECT 0 AS n UNION ALL SELECT 1) s",
+        "SELECT count(*) + 1 FROM (SELECT id AS n FROM users UNION ALL SELECT NULL::integer) s",
+        "SELECT count(*) + 1 FROM users",
+    ],
+)
+def test_a_value_computed_above_a_set_operation_is_still_proven(schema: str, sql: str) -> None:
+    setup(schema)
+    assert verdicts(schema, sql.replace("<union>", UNION)) == [EXPR]
