@@ -312,6 +312,26 @@ def test_user_operator_on_numbers_disables_its_name(schema: str, sql: LiteralStr
         assert None in [row[0] for row in conn.execute(sql)]
 
 
+# a renamed column hides the type of the operation, so the cast may be the user's, which can lose the value
+def test_user_cast_to_a_number_disables_casts_of_arithmetic(schema: str) -> None:
+    setup(
+        schema,
+        "CREATE TABLE dated (id integer NOT NULL, day date NOT NULL)",
+        "INSERT INTO dated VALUES (1, '2026-01-01')",
+        "CREATE FUNCTION no_number(date) RETURNS numeric LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END'",
+    )
+    sql: LiteralString = "SELECT (id + 1)::numeric + 1 FROM users"
+    assert verdicts(schema, sql) == [EXPR]
+    with psycopg.connect(schema, autocommit=True) as conn:
+        conn.execute("CREATE CAST (date AS numeric) WITH FUNCTION no_number(date)")
+    renamed: LiteralString = "SELECT (id + 1)::numeric + 1 FROM dated AS a(day, id)"
+    assert verdicts(schema, renamed)[0][0]
+    assert verdicts(schema, sql)[0][0]
+    assert verdicts(schema, "SELECT id + 1 FROM users") == [EXPR]
+    with psycopg.connect(schema) as conn:
+        assert conn.execute(renamed).fetchall() == [(None,)]
+
+
 # an operator that cannot return a number, such as `hstore - text`, changes nothing
 def test_user_operator_returning_something_else_is_ignored(schema: str) -> None:
     setup(schema, "CREATE FUNCTION mood_math(mood, integer) RETURNS mood LANGUAGE sql STRICT AS 'SELECT $1'")
