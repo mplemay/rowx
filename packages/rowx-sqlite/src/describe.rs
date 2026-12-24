@@ -43,6 +43,8 @@ pub struct ColumnInfo {
     type_name: String,
     type_key: Option<String>,
     element_key: Option<String>,
+    // SQLite has no enum type
+    enum_labels: Option<Vec<String>>,
     nullable: bool,
     reason: String,
     reason_detail: Option<String>,
@@ -89,6 +91,7 @@ impl From<sqlite::ColumnInfo> for ColumnInfo {
         Self {
             type_key: col.kind.and_then(key_of).map(str::to_owned),
             element_key: None,
+            enum_labels: None,
             reason: col.reason.name().to_owned(),
             reason_detail: col.reason.detail().map(str::to_owned),
             name: col.name,

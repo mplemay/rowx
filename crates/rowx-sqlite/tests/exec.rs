@@ -592,3 +592,61 @@ async fn execute_of_a_select_is_refused_without_effect() -> TestResult {
     assert_eq!(ints(&conn, "SELECT 2").await?, [2]);
     Ok(())
 }
+
+#[tokio::test]
+async fn a_script_reports_one_count_per_statement() -> TestResult {
+    let conn = connect(&memory()).await?;
+    let counts = conn
+        .execute_script(
+            "CREATE TABLE t (a TEXT); INSERT INTO t VALUES ('a;b'), ('c');; DELETE FROM t WHERE a = 'c'; -- done",
+        )
+        .await?;
+    assert_eq!(counts, [0, 2, 1]);
+    for blank in ["", " ", ";;", "-- nothing"] {
+        assert_eq!(conn.execute_script(blank).await?, [] as [u64; 0]);
+    }
+    assert!(conn.is_autocommit().await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failing_script_keeps_nothing() -> TestResult {
+    let conn = connect(&memory()).await?;
+    run(&conn, "CREATE TABLE t (a INTEGER)").await?;
+    for second in [
+        "INSERT INTO missing VALUES (1)",
+        "SELECT 1",
+        "DELETE FROM t WHERE a = ?1",
+        "COMMIT",
+        "SAVEPOINT s",
+    ] {
+        let script = format!("INSERT INTO t VALUES (1); {second}");
+        assert!(conn.execute_script(&script).await.is_err(), "{second}");
+        assert!(conn.is_autocommit().await?, "{second}");
+        assert_eq!(ints(&conn, "SELECT count(*) FROM t").await?, [0]);
+    }
+    // the authorizer the script ran under is gone
+    conn.simple("BEGIN").await?;
+    conn.simple("ROLLBACK").await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_script_in_a_transaction_leaves_the_transaction_to_its_owner() -> TestResult {
+    let conn = connect(&memory()).await?;
+    run(&conn, "CREATE TABLE t (a INTEGER)").await?;
+    conn.simple("BEGIN").await?;
+    run(&conn, "INSERT INTO t VALUES (0)").await?;
+    assert!(
+        conn.execute_script("INSERT INTO t VALUES (1); INSERT INTO missing VALUES (1)")
+            .await
+            .is_err()
+    );
+    assert!(!conn.is_autocommit().await?);
+    assert_eq!(ints(&conn, "SELECT a FROM t").await?, [0]);
+    conn.execute_script("INSERT INTO t VALUES (2)").await?;
+    assert!(!conn.is_autocommit().await?);
+    conn.simple("ROLLBACK").await?;
+    assert_eq!(ints(&conn, "SELECT count(*) FROM t").await?, [0]);
+    Ok(())
+}

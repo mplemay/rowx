@@ -10,9 +10,9 @@ if TYPE_CHECKING:
 
     from rowx_core._connection import BaseConnection
     from rowx_core._executor import StreamHandle
-    from rowx_core._rowplan import ShapeSpec
+    from rowx_core._rowplan import ColumnFlag, ShapeSpec
 
-type StreamArgs[S] = tuple[str, list[object], Sequence[int] | None, bool, int | None, int, ShapeSpec | S | None]
+type StreamArgs[S] = tuple[str, list[object], Sequence[ColumnFlag] | None, bool, int | None, int, ShapeSpec | S | None]
 type Hook[C] = Callable[[C], Awaitable[None]]
 
 DEFAULT_MAX_SIZE: Final[int] = 10
@@ -66,7 +66,7 @@ class StreamOpener[S](Protocol):
         self,
         sql: str,
         params: list[object],
-        mask: Sequence[int] | None,
+        mask: Sequence[ColumnFlag] | None,
         scalar: bool,  # ruff: ignore[boolean-annotated-positional-parameter]
         arity: int | None,
         batch_size: int,
@@ -215,7 +215,7 @@ class NativePool[N: PooledNative, S](Protocol):
         self,
         sql: str,
         params: list[object],
-        mask: Sequence[int] | None,
+        mask: Sequence[ColumnFlag] | None,
         scalar: bool,  # ruff: ignore[boolean-annotated-positional-parameter]
         limit_one: bool,  # ruff: ignore[boolean-annotated-positional-parameter]
         arity: int | None,
@@ -225,13 +225,14 @@ class NativePool[N: PooledNative, S](Protocol):
         self,
         sql: str,
         params: list[object],
-        mask: Sequence[int] | None,
+        mask: Sequence[ColumnFlag] | None,
         scalar: bool,  # ruff: ignore[boolean-annotated-positional-parameter]
         arity: int | None,
         batch_size: int,
         shape: S | None,
     ) -> StreamHandle: ...
     async def _execute(self, sql: str, params: list[object]) -> int: ...
+    async def _execute_script(self, sql: str) -> list[int]: ...
     @property
     def size(self) -> int: ...
     @property
@@ -398,7 +399,7 @@ class BasePool[C: BaseConnection[Any, Any], N: PooledNative, S, P: NativePool[An
         self,
         sql: str,
         params: list[object],
-        mask: Sequence[int] | None,
+        mask: Sequence[ColumnFlag] | None,
         scalar: bool,  # ruff: ignore[boolean-annotated-positional-parameter]
         limit_one: bool,  # ruff: ignore[boolean-annotated-positional-parameter]
         arity: int | None,
@@ -413,7 +414,7 @@ class BasePool[C: BaseConnection[Any, Any], N: PooledNative, S, P: NativePool[An
         self,
         sql: str,
         params: list[object],
-        mask: Sequence[int] | None,
+        mask: Sequence[ColumnFlag] | None,
         scalar: bool,  # ruff: ignore[boolean-annotated-positional-parameter]
         arity: int | None,
         batch_size: int,
@@ -428,6 +429,12 @@ class BasePool[C: BaseConnection[Any, Any], N: PooledNative, S, P: NativePool[An
             async with self.acquire() as conn:
                 return await conn._execute(sql, params)  # ruff: ignore[private-member-access]
         return await self._impl._execute(sql, params)  # ruff: ignore[private-member-access]
+
+    async def _execute_script(self, sql: str) -> list[int]:
+        if self._via_python:
+            async with self.acquire() as conn:
+                return await conn._execute_script(sql)  # ruff: ignore[private-member-access]
+        return await self._impl._execute_script(sql)  # ruff: ignore[private-member-access]
 
     async def __aenter__(self) -> Self:
         await self.open()

@@ -9,6 +9,7 @@ use rowx_core::error::CoreError;
 use rowx_core::state::State;
 use rowx_py_core::errors::interface_error;
 use rowx_py_core::exec::{on_cancel, watch};
+use rowx_py_core::row::ColumnFlag;
 use rowx_py_core::row::{self, Layout, nullable_mask};
 use rowx_sqlite::cancel::{self, Hook};
 use rowx_sqlite::conn::Connection as SqliteConnection;
@@ -24,8 +25,8 @@ use crate::named::{RowShape, layout_named};
 #[derive(Debug)]
 pub(crate) struct FetchArgs {
     pub sql: String,
-    // one flag byte per column: bit 0 is nullable
-    pub mask: Option<Vec<u8>>,
+    // one per column: bit 0 is nullable
+    pub mask: Option<Vec<ColumnFlag>>,
     pub scalar: bool,
     pub limit_one: bool,
     pub arity: Option<usize>,
@@ -306,6 +307,40 @@ fn execute_work(sql: String, params: Vec<Param>) -> impl FnOnce(Arc<Core>, Hook)
             conn.execute(&sql, params)
                 .await
                 .map_err(|err| Failure::at(err, &sql))
+        })
+    }
+}
+
+/// # Errors
+/// `ConnectionBusyError`/`InterfaceError` when the connection cannot be claimed.
+pub(crate) fn execute_script<'py>(
+    py: Python<'py>,
+    core: &Arc<Core>,
+    sql: String,
+) -> PyResult<Bound<'py, PyAny>> {
+    run(py, core, script_work(sql))
+}
+
+/// The work of one `execute_script`, for a caller that drives it itself.
+pub(crate) async fn run_execute_script(
+    core: Arc<Core>,
+    hook: Hook,
+    sql: String,
+) -> PyResult<Vec<u64>> {
+    drive(core, hook, script_work(sql)).await
+}
+
+type Scripting = Pin<Box<dyn Future<Output = Result<Vec<u64>, Failure>> + Send>>;
+
+fn script_work(sql: String) -> impl FnOnce(Arc<Core>, Hook) -> Scripting {
+    move |core, _| {
+        Box::pin(async move {
+            if core.aborted() {
+                return Err(Failure::Aborted);
+            }
+            let conn = core.conn.lock().await;
+            // SQLite's error offset counts from the failing statement, not the script, so no position
+            conn.execute_script(&sql).await.map_err(Failure::from)
         })
     }
 }

@@ -2,13 +2,14 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, override
 
 import pytest
-from rowx_core import Compiler, Executor, InterfaceError, query, query_unchecked
+from rowx_core import Compiler, Executor, InterfaceError, QueryResult, query, query_unchecked
 from rowx_core._template import Compiled, Parameter, TemplatePlan, iter_parts
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from rowx_core import ShapeSpec
+    from rowx_core._rowplan import ColumnFlag
 
 
 @dataclass(slots=True, kw_only=True, frozen=True)
@@ -51,6 +52,7 @@ class FakeExecutor(Executor):
     rows: list[object] = field(default_factory=list)
     calls: list[tuple[str, list[object]]] = field(default_factory=list)
     closed: bool = False
+    script_counts: list[int] = field(default_factory=list)
 
     @property
     @override
@@ -62,7 +64,7 @@ class FakeExecutor(Executor):
         self,
         sql: str,
         params: list[object],
-        mask: Sequence[int] | None,
+        mask: Sequence[ColumnFlag] | None,
         scalar: bool,
         limit_one: bool,
         arity: int | None,
@@ -76,7 +78,7 @@ class FakeExecutor(Executor):
         self,
         sql: str,
         params: list[object],
-        mask: Sequence[int] | None,
+        mask: Sequence[ColumnFlag] | None,
         scalar: bool,
         arity: int | None,
         batch_size: int,
@@ -89,6 +91,11 @@ class FakeExecutor(Executor):
     async def _execute(self, sql: str, params: list[object]) -> int:
         self.calls.append((sql, params))
         return len(params)
+
+    @override
+    async def _execute_script(self, sql: str) -> list[int]:
+        self.calls.append((sql, []))
+        return self.script_counts
 
 
 @pytest.mark.asyncio
@@ -157,3 +164,30 @@ def test_unchecked_capture_retains_shared_nested_templates() -> None:
         template = t"{template}{template}"
     statement = query_unchecked(template)
     assert statement is not None
+
+
+@pytest.mark.asyncio
+async def test_execute_script_returns_one_result_per_statement() -> None:
+    conn = FakeExecutor(dialect=FakeCompiler(marker="?"), script_counts=[0, 2])
+    table = "my table"
+    nested = t"DELETE FROM {table:ident}"
+    results = await query_unchecked[int](t"CREATE TABLE x (a); {nested}").execute_script(conn)
+    assert results == [QueryResult(rows_affected=0), QueryResult(rows_affected=2)]
+    assert len(conn.calls) == 1
+    assert conn.calls[0][1] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("nested", [False, True])
+async def test_execute_script_rejects_interpolated_values_before_sending(nested: bool) -> None:  # ruff: ignore[boolean-annotated-positional-parameter]
+    conn = FakeExecutor(dialect=FakeCompiler(marker="?"))
+    value = "1); DROP TABLE x; --"
+    inner = t"INSERT INTO x VALUES ({value})"
+    template = t"DELETE FROM x; {inner}" if nested else t"INSERT INTO x VALUES ({value})"
+    with pytest.raises(InterfaceError, match="no interpolated values"):
+        await query_unchecked(template).execute_script(conn)
+    assert conn.calls == []
+
+
+def test_only_unchecked_queries_run_scripts() -> None:
+    assert not hasattr(query(t"SELECT 1"), "execute_script")

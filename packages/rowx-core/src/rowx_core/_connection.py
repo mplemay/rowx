@@ -9,7 +9,7 @@ if TYPE_CHECKING:
     from typing import Any
 
     from rowx_core._executor import StreamHandle
-    from rowx_core._rowplan import ShapeSpec
+    from rowx_core._rowplan import ColumnFlag, ShapeSpec
     from rowx_core._template import Compiler
     from rowx_core._transaction import BaseTransaction
 
@@ -25,7 +25,7 @@ class NativeConnection[S](Protocol):
         self,
         sql: str,
         params: list[object],
-        mask: Sequence[int] | None,
+        mask: Sequence[ColumnFlag] | None,
         scalar: bool,  # ruff: ignore[boolean-annotated-positional-parameter]
         limit_one: bool,  # ruff: ignore[boolean-annotated-positional-parameter]
         arity: int | None,
@@ -36,7 +36,7 @@ class NativeConnection[S](Protocol):
         self,
         sql: str,
         params: list[object],
-        mask: Sequence[int] | None,
+        mask: Sequence[ColumnFlag] | None,
         scalar: bool,  # ruff: ignore[boolean-annotated-positional-parameter]
         arity: int | None,
         batch_size: int,
@@ -44,6 +44,7 @@ class NativeConnection[S](Protocol):
     ) -> StreamHandle: ...
 
     async def _execute(self, sql: str, params: list[object]) -> int: ...
+    async def _execute_script(self, sql: str) -> list[int]: ...
     async def ping(self) -> None: ...
     async def close(self) -> None: ...
     def detach(self) -> None: ...
@@ -107,7 +108,7 @@ class BaseConnection[I: NativeConnection[Any], S]:
         self,
         sql: str,
         params: list[object],
-        mask: Sequence[int] | None,
+        mask: Sequence[ColumnFlag] | None,
         scalar: bool,  # ruff: ignore[boolean-annotated-positional-parameter]
         limit_one: bool,  # ruff: ignore[boolean-annotated-positional-parameter]
         arity: int | None,
@@ -126,7 +127,7 @@ class BaseConnection[I: NativeConnection[Any], S]:
         self,
         sql: str,
         params: list[object],
-        mask: Sequence[int] | None,
+        mask: Sequence[ColumnFlag] | None,
         scalar: bool,  # ruff: ignore[boolean-annotated-positional-parameter]
         arity: int | None,
         batch_size: int,
@@ -139,6 +140,15 @@ class BaseConnection[I: NativeConnection[Any], S]:
     async def _execute(self, sql: str, params: list[object]) -> int:
         try:
             return await self._impl._execute(sql, params)  # ruff: ignore[private-member-access]
+        except ConnectionBusyError:
+            raise
+        except BaseException:
+            self._note_failure()
+            raise
+
+    async def _execute_script(self, sql: str) -> list[int]:
+        try:
+            return await self._impl._execute_script(sql)  # ruff: ignore[private-member-access]
         except ConnectionBusyError:
             raise
         except BaseException:

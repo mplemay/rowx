@@ -2199,6 +2199,36 @@ def test_the_whole_generic_base_chain_is_counted_even_when_only_the_row_class_ha
     assert "deeper than 16" in resolution.diagnostic.message
 
 
+PACKAGE_ROWS: Final[str] = "from dataclasses import dataclass\n@dataclass\nclass User:\n    id: int\n"
+
+
+@pytest.mark.parametrize("statement", ["from . import rows", "from acme import rows", "from . import rows as rows"])
+@pytest.mark.parametrize(
+    ("head", "row"),
+    [("import acme\n", "acme.rows.User"), ("from acme import rows\n", "rows.User")],
+)
+def test_a_package_that_imports_its_own_submodule_is_not_a_cycle(
+    tmp_path: Path, statement: str, head: str, row: str
+) -> None:
+    write(
+        tmp_path,
+        {
+            "acme/__init__.py": f"{statement}\n",
+            "acme/rows.py": PACKAGE_ROWS,
+            "main.py": head + QUERY.format(t=row),
+        },
+    )
+    assert [field.names for field in row_type(resolve(tmp_path, "main.py")).fields] == [("id",)]
+
+
+def test_a_package_that_imports_a_missing_submodule_says_so(tmp_path: Path) -> None:
+    write(
+        tmp_path,
+        {"acme/__init__.py": "from . import rows\n", "main.py": "import acme\n" + QUERY.format(t="acme.rows.User")},
+    )
+    assert "`rows` isn't defined in a project module" in str(resolve(tmp_path, "main.py"))
+
+
 def test_a_generic_row_type_never_imports_the_user_module(tmp_path: Path) -> None:
     write(
         tmp_path,
@@ -2208,3 +2238,123 @@ def test_a_generic_row_type_never_imports_the_user_module(tmp_path: Path) -> Non
         },
     )
     assert len(leaves(resolve(tmp_path, "main.py"))) == 2
+
+
+@pytest.mark.parametrize(
+    "files",
+    [
+        {"main.py": "from typing import NewType as NT\nUserId = NT('UserId', int)\n"},
+        {"main.py": "import typing as t\nUserId = t.NewType('UserId', int)\n"},
+        {"main.py": "import typing_extensions\nUserId = typing_extensions.NewType('UserId', int)\n"},
+        {
+            "ids.py": "from typing import NewType\nUserId = NewType('UserId', int)\n",
+            "main.py": "from ids import UserId\n",
+        },
+        {
+            "ids.py": "from typing import NewType\nId = NewType('Id', int)\n",
+            "main.py": "import ids\nfrom typing import NewType\nUserId = NewType('UserId', ids.Id)\n",
+        },
+    ],
+)
+def test_a_newtype_is_resolved_as_its_base(tmp_path: Path, files: dict[str, str]) -> None:
+    write(tmp_path, {**files, "main.py": files["main.py"] + QUERY.format(t="UserId | None")})
+    assert leaves(resolve(tmp_path, "main.py")) == [("int", True)]
+
+
+def test_a_newtype_is_imported_from_a_resolution_root(tmp_path: Path) -> None:
+    write(
+        tmp_path,
+        {
+            "lib/ids.py": "from typing import NewType\nUserId = NewType('UserId', int)\n",
+            "app/main.py": "from ids import UserId\n" + QUERY.format(t="UserId"),
+        },
+    )
+    [call] = discover_file(tmp_path / "app" / "main.py").calls
+    graph = ModuleGraph(resolution_roots=(tmp_path / "lib",))
+    resolution = resolve_row_type(graph, call, (tmp_path / "app",), backend=PG_RULES)
+    assert leaves(resolution) == [("int", False)]
+
+
+@pytest.mark.parametrize(
+    ("definition", "rule", "message"),
+    [
+        ("N = NewType(name, int)", "unresolved-row-type", "needs a literal name and a base type"),
+        ("N = NewType(*args)", "unresolved-row-type", "needs a literal name and a base type"),
+        ("N = NewType('N', tp=int)", "unresolved-row-type", "needs a literal name and a base type"),
+        (
+            "N = NewType('N', Missing)",
+            "unresolved-row-type",
+            "can't be resolved statically (the base of `NewType` `N`)",
+        ),
+        ("N = NewType('N', N)", "unresolved-row-type", "is defined in terms of itself"),
+        ("class U: ...\nN = NewType('N', U)", "invalid-row-type", "`NewType` `N` is over the class `U`"),
+        ("N = NewType('N', Literal[1])", "invalid-row-type", "(the base of `NewType` `N`)"),
+        ("N = NewType('N', list[int])", "invalid-row-type", "`NewType` `N` is over `list[int]`"),
+    ],
+)
+def test_an_unreadable_or_unsupported_newtype_is_named(
+    tmp_path: Path, definition: str, rule: str, message: str
+) -> None:
+    source = f"from typing import Literal, NewType\n{definition}\n"
+    write(tmp_path, {"main.py": source + QUERY.format(t="N")})
+    diagnostic = resolve(tmp_path, "main.py").diagnostic
+    assert diagnostic is not None
+    assert diagnostic.rule == rule
+    assert message in diagnostic.message
+
+
+def enum_values(resolution: Resolution) -> list[tuple[str, ...] | None]:
+    return [None if elem.enum is None else elem.enum.values for elem in row_type(resolution).elements]
+
+
+@pytest.mark.parametrize(
+    "files",
+    [
+        {"main.py": "from enum import StrEnum, auto\nclass Mood(StrEnum):\n    SAD = 'sad'\n    OK = auto()\n"},
+        {
+            "moods.py": "import enum as e\nclass Mood(e.StrEnum):\n    SAD = 'sad'\n    OK = e.auto()\n",
+            "main.py": "from moods import Mood\n",
+        },
+        {
+            "base.py": "from enum import StrEnum as Text\nclass Base(Text):\n    pass\n",
+            "main.py": "from enum import auto\nfrom base import Base\nclass Mood(Base):\n    SAD = 'sad'\n    OK = auto()\n",
+        },
+    ],
+)
+def test_the_members_of_a_str_enum_are_read(tmp_path: Path, files: dict[str, str]) -> None:
+    write(tmp_path, {**files, "main.py": files["main.py"] + QUERY.format(t="Mood | None")})
+    resolution = resolve(tmp_path, "main.py")
+    assert leaves(resolution) == [("StrEnum", True)]
+    assert enum_values(resolution) == [("sad", "ok")]
+
+
+@pytest.mark.parametrize(
+    ("body", "rule", "message"),
+    [
+        ("    A = NAME", "unresolved-row-type", "isn't a string literal or `auto()`"),
+        ("    A = 'a', 'b'", "unresolved-row-type", "isn't a string literal or `auto()`"),
+        ("    for x in ():\n        pass", "unresolved-row-type", "can't be read statically"),
+        ("    @deco\n    def f(self): ...", "unresolved-row-type", "may make it a member"),
+        ("    _ignore_ = ['x']\n    A = 'a'", "invalid-row-type", "sets `_ignore_`"),
+        (
+            "    def _missing_(cls, value): ...\n    A = 'a'",
+            "invalid-row-type",
+            "overrides `_missing_`",
+        ),
+    ],
+)
+def test_an_unreadable_str_enum_is_named(tmp_path: Path, body: str, rule: str, message: str) -> None:
+    source = f"from enum import StrEnum\nclass Mood(StrEnum):\n{body}\n"
+    write(tmp_path, {"main.py": source + QUERY.format(t="Mood")})
+    diagnostic = resolve(tmp_path, "main.py").diagnostic
+    assert diagnostic is not None
+    assert diagnostic.rule == rule
+    assert message in diagnostic.message
+
+
+def test_an_unknown_decorator_on_a_str_enum_is_refused(tmp_path: Path) -> None:
+    source = "from enum import StrEnum\n@deco\nclass Mood(StrEnum):\n    A = 'a'\n"
+    write(tmp_path, {"main.py": source + QUERY.format(t="Mood")})
+    diagnostic = resolve(tmp_path, "main.py").diagnostic
+    assert diagnostic is not None
+    assert "the decorator `deco` on `Mood` is unknown" in diagnostic.message

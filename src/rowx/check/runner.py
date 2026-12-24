@@ -3,6 +3,7 @@ import asyncio
 from collections import Counter, deque
 from contextlib import AsyncExitStack, suppress
 from dataclasses import dataclass, field, replace
+from functools import partial
 from re import DOTALL, IGNORECASE, Pattern, compile as re_compile, escape as re_escape, sub
 from typing import TYPE_CHECKING, Final, Literal
 from urllib.parse import parse_qsl, quote, unquote, urlsplit
@@ -29,10 +30,11 @@ from rowx.check.compare import (
 )
 from rowx.check.construction import template_reports
 from rowx.check.discover import discover_source, too_deep
-from rowx.check.model import Diagnostic, Rule, Span
+from rowx.check.fix import propose
+from rowx.check.model import Diagnostic, Rewrite, Rule, Span
 from rowx.check.params import ParamInference
 from rowx.check.render import Report, null_reason_note, strip_controls
-from rowx.check.resolve import ModuleGraph, RowType, resolve_row_type, roots_for
+from rowx.check.resolve import ModuleGraph, RowType, newtype_base, resolve_row_type, roots_for
 from rowx.check.sourcemap import SourceMap, SourceMapper
 
 if TYPE_CHECKING:
@@ -166,6 +168,8 @@ class RunResult:
     statistics: Statistics
     coverage: list[SiteCoverage] = field(default_factory=list)
     inspection: list[InspectedSite] = field(default_factory=list)
+    # the bytes each file had when it was checked, so `--fix` never writes through a stale read
+    contents: dict[Path, bytes] = field(default_factory=dict)
 
 
 @dataclass(slots=True, kw_only=True)
@@ -355,11 +359,8 @@ async def describe_all(
 
 def _element_spans(site: _Site) -> tuple[Span, ...] | None:
     node, row_type = site.call.row_type, site.row_type
-    if row_type is None or row_type.kind != "tuple" or not isinstance(node, ast.Subscript):
-        return None
-    if not isinstance(node.value, ast.Name | ast.Attribute):
-        return None
-    if getattr(node.value, "id", getattr(node.value, "attr", "")) not in {"tuple", "Tuple"}:
+    # the resolver decides: a subscript spelled `tuple` may be an alias whose arguments are in another order
+    if row_type is None or not row_type.direct or not isinstance(node, ast.Subscript):
         return None
     elements = node.slice.elts if isinstance(node.slice, ast.Tuple) else [node.slice]
     if len(elements) != len(row_type.elements):
@@ -509,6 +510,7 @@ def _column_desc(column: ColumnInfo) -> ColumnDesc:
         reason_detail=column.reason_detail,
         element_key=column.element_key,
         raw_name=column.raw_name,
+        enum_labels=None if column.enum_labels is None else tuple(column.enum_labels),
     )
 
 
@@ -547,7 +549,33 @@ def _row_reports(site: _Site, described: Describe, backend: CheckerBackend) -> l
     )
     site.coverage.row_unresolved = row_type.kind == "named" and any(field.names is None for field in row_type.fields)
     site.coverage.row_comparison = "partially compared" if incomplete else "compared"
-    return [_finding_report(site, finding, descs, order) for order, finding in enumerate(findings)]
+    return [
+        replace(_finding_report(site, finding, descs, order), fix=_rewrite(site, finding, findings, descs, backend))
+        for order, finding in enumerate(findings)
+    ]
+
+
+def _rewrite(
+    site: _Site,
+    finding: Finding,
+    findings: list[Finding],
+    columns: tuple[ColumnDesc, ...],
+    backend: CheckerBackend,
+) -> Rewrite | None:
+    row_type = site.row_type
+    if row_type is None or (proposed := propose(finding, findings, columns, row_type, backend)) is None:
+        return None
+    # only an annotation written at the call is rewritten, never an alias or a class that other queries share
+    if row_type.kind == "scalar":
+        span = site.call.row_type_span
+    elif finding.element is not None and (elements := _element_spans(site)) is not None:
+        span = elements[finding.element]
+    else:
+        return None
+    if span is None:
+        return None
+    type_name, nullable = proposed
+    return Rewrite(span=span, type_name=type_name, nullable=nullable)
 
 
 def _finding_report(
@@ -683,7 +711,11 @@ def _file_sites(  # ruff: ignore[too-many-parameters, too-many-positional-parame
 ) -> tuple[list[Report], list[_Site]]:
     reports: list[Report] = []
     sites: list[_Site] = []
-    inference = ParamInference(result.tree, backend, dsn) if result.tree is not None else None
+    inference = (
+        ParamInference(result.tree, backend, dsn, partial(newtype_base, graph, path, roots))
+        if result.tree is not None
+        else None
+    )
     mapper = SourceMapper(result.source or "", None if backend is None else backend.compiler)
     reports.extend(template_reports(path, result.templates, mapper, inference))
     # one vocabulary load for the file; a URL that cannot be loaded must not reach resolve_row_type
@@ -693,6 +725,7 @@ def _file_sites(  # ruff: ignore[too-many-parameters, too-many-positional-parame
         resolution = resolve_row_type(graph, call, roots, row_backend, row_dsn)
         if resolution.diagnostic is not None:
             reports.append(Report(diagnostic=resolution.diagnostic, help=resolution.help))
+        reports.extend(Report(diagnostic=warning) for warning in resolution.warnings)
         if call.template is None:
             continue
         try:
@@ -723,14 +756,18 @@ def _collect(  # ruff: ignore[too-many-parameters, too-many-positional-parameter
     dsn: str | None = None,
     coverage: list[SiteCoverage] | None = None,
     boundary: Path | None = None,
+    contents: dict[Path, bytes] | None = None,
 ) -> tuple[list[_Site], list[Report], dict[Path, str], CheckerBackend | None]:
-    graph = ModuleGraph(boundary)
+    graph = ModuleGraph(boundary, config.resolution_roots)
     sites: list[_Site] = []
     reports: list[Report] = []
     sources: dict[Path, str] = {}
     for path in files:
         stats.files += 1
-        result = discover_source(path, path.read_bytes())
+        data = path.read_bytes()
+        if contents is not None:
+            contents[path] = data
+        result = discover_source(path, data)
         reports.extend(Report(diagnostic=diagnostic) for diagnostic in result.diagnostics)
         stats.unchecked += result.unchecked_count
         file_coverage = {span: SiteCoverage(path=path, span=span, kind=kind) for kind, span in result.recognized}
@@ -781,9 +818,10 @@ async def run_check(  # ruff: ignore[too-many-parameters, too-many-positional-pa
     hooks = hooks or Hooks()
     stats = Statistics()
     selected = backend
-    coverage: list[SiteCoverage] = []
-    inspection: list[InspectedSite] = []
-    sites, reports, sources, selected = _collect(config, files, stats, selected, dsn, coverage, boundary)
+    result = RunResult(reports=[], sources={}, statistics=stats)
+    sites, reports, sources, selected = _collect(
+        config, files, stats, selected, dsn, result.coverage, boundary, result.contents
+    )
     statements = sorted({site.sourcemap.sql for site in sites})
     stats.distinct_sql = len(statements)
     if statements:
@@ -813,7 +851,7 @@ async def run_check(  # ruff: ignore[too-many-parameters, too-many-positional-pa
             outcome = outcomes[site.sourcemap.sql]
             reports.extend(_evaluate(site, outcome, selected))
             if inspect and not isinstance(outcome, (DatabaseError, _Operational)):
-                inspection.append(
+                result.inspection.append(
                     _inspection(
                         site,
                         outcome,
@@ -823,4 +861,5 @@ async def run_check(  # ruff: ignore[too-many-parameters, too-many-positional-pa
                     )
                 )
     stats.by_rule.update(report.diagnostic.rule for report in reports)
-    return RunResult(reports=reports, sources=sources, statistics=stats, coverage=coverage, inspection=inspection)
+    result.reports, result.sources = reports, sources
+    return result

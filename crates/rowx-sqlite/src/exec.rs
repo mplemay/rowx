@@ -281,8 +281,6 @@ pub(crate) fn execute_sql(ctx: &Ctx, sql: &str, params: &[Param]) -> Result<u64,
     if ctx.shared.is_cancelled() {
         return Err(interrupted());
     }
-    // declared before the statement, so it drops after the statement was reset
-    let armed;
     let mut stmt = ctx.conn.prepare_cached(sql)?;
     require_statement(&stmt)?;
     // checked before anything steps: `Statement::execute` applies a write before it notices the rows,
@@ -300,21 +298,7 @@ pub(crate) fn execute_sql(ctx: &Ctx, sql: &str, params: &[Param]) -> Result<u64,
     for (index, param) in params.iter().enumerate() {
         stmt.raw_bind_parameter(index + 1, param)?;
     }
-    // The clock starts right before the step: `sqlite3_interrupt` with no statement running is a no-op
-    // that the first step clears, so an interrupt fired during prepare or bind would be lost.
-    armed = ctx.timer.as_ref().map(Timer::arm);
-    let total = ctx.conn.total_changes();
-    let changed = stmt.raw_execute();
-    drop(armed);
-    let changed = changed?;
-    // `sqlite3_changes` keeps the count of the last INSERT, UPDATE or DELETE, so a statement that changed
-    // nothing (DDL, a `DELETE` that matched no row) must not report a stale one
-    let changed = if ctx.conn.total_changes() == total {
-        0
-    } else {
-        changed
-    };
-    u64::try_from(changed).map_err(|_| Error::Interface("negative change count".to_owned()))
+    step_counted(ctx, &mut stmt)
 }
 
 /// The rows of a `fetch`, and the column-to-field mapping when the shape is named.
@@ -666,8 +650,22 @@ impl Connection {
         })
     }
 
-    /// Runs a multi-statement script for migrations. Runtime multi-statement execution is a non-goal
-    /// (#300), so this is separate from `execute`. The statement timeout does not apply: a migration
+    /// Runs every statement of `sql` atomically and returns the rows each one changed. The script runs in
+    /// a transaction of its own, or in a savepoint when one is open already, so a failure keeps nothing of
+    /// it. The statement timeout applies to each statement.
+    ///
+    /// A statement may not return rows, take a parameter, or control transactions (`BEGIN`, `COMMIT`,
+    /// `ROLLBACK`, `SAVEPOINT`, `RELEASE`).
+    ///
+    /// # Errors
+    /// `Sqlite` for the first failing statement, `Interface` for one a script cannot hold.
+    pub async fn execute_script(&self, sql: &str) -> Result<Vec<u64>, Error> {
+        let sql = sql.to_owned();
+        self.call(move |ctx| script_sql(ctx, &sql)).await
+    }
+
+    /// Runs a multi-statement script for migrations. Unlike `execute_script` it opens no transaction,
+    /// returns no counts and steps through rows. The statement timeout does not apply: a migration
     /// is expected to run long, and a cancel still interrupts it.
     ///
     /// A script may not end or start a transaction of its own (`BEGIN`, `COMMIT`, `ROLLBACK`): the
@@ -683,39 +681,163 @@ impl Connection {
             if ctx.shared.is_cancelled() {
                 return Err(interrupted());
             }
-            let untrusted = ctx.untrusted;
-            // the callbacks for a statement's own text fire while it is prepared; the ones for what
-            // SQLite does inside a running statement fire while it is stepped
-            let preparing = Arc::new(AtomicBool::new(false));
-            let gate = Arc::clone(&preparing);
-            ctx.conn.authorizer(Some(move |auth: AuthContext<'_>| {
-                if gate.load(Ordering::Relaxed)
-                    && matches!(auth.action, AuthAction::Transaction { .. })
-                {
-                    Authorization::Deny
-                } else if untrusted {
-                    authorize(auth)
-                } else {
-                    Authorization::Allow
-                }
-            }))?;
-            let outcome = run_script(&ctx.conn, &sql, &preparing);
-            // back to what the connection was opened with
-            let restored = if untrusted {
-                ctx.conn.authorizer(Some(authorize))
-            } else {
-                ctx.conn
-                    .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
-            };
-            outcome?;
-            restored?;
+            guarded(ctx, TxnControl::Transactions, |preparing| {
+                run_migration(&ctx.conn, &sql, preparing)
+            })?
+            .0?;
             Ok(())
         })
         .await
     }
 }
 
-fn run_script(
+// which transaction control a script's own statements may not use
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TxnControl {
+    Transactions,
+    TransactionsAndSavepoints,
+}
+
+// Runs `run` under an authorizer that refuses transaction control while `preparing` is set, and puts the
+// connection's own authorizer back. The second value says whether something was refused.
+fn guarded<R>(
+    ctx: &Ctx,
+    refused: TxnControl,
+    run: impl FnOnce(&AtomicBool) -> R,
+) -> rusqlite::Result<(R, bool)> {
+    let untrusted = ctx.untrusted;
+    // the callbacks for a statement's own text fire while it is prepared; the ones for what
+    // SQLite does inside a running statement fire while it is stepped
+    let preparing = Arc::new(AtomicBool::new(false));
+    let gate = Arc::clone(&preparing);
+    let denied = Arc::new(AtomicBool::new(false));
+    let report = Arc::clone(&denied);
+    ctx.conn.authorizer(Some(move |auth: AuthContext<'_>| {
+        let control = match auth.action {
+            AuthAction::Transaction { .. } => true,
+            AuthAction::Savepoint { .. } => refused == TxnControl::TransactionsAndSavepoints,
+            _ => false,
+        };
+        if control && gate.load(Ordering::Relaxed) {
+            report.store(true, Ordering::Relaxed);
+            Authorization::Deny
+        } else if untrusted {
+            authorize(auth)
+        } else {
+            Authorization::Allow
+        }
+    }))?;
+    let outcome = run(&preparing);
+    // back to what the connection was opened with
+    if untrusted {
+        ctx.conn.authorizer(Some(authorize))?;
+    } else {
+        ctx.conn
+            .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
+    }
+    Ok((outcome, denied.load(Ordering::Relaxed)))
+}
+
+// an interrupt resent while a cancelled script settles can break its rollback, so it is tried again
+const UNDO_ATTEMPTS: usize = 3;
+
+fn script_sql(ctx: &Ctx, sql: &str) -> Result<Vec<u64>, Error> {
+    if ctx.shared.is_cancelled() {
+        return Err(interrupted());
+    }
+    let (commit, undo) = if ctx.conn.is_autocommit() {
+        // taking the write lock up front means no statement has to upgrade a read lock; a read-only
+        // connection refuses that
+        match ctx.conn.execute_batch("BEGIN IMMEDIATE") {
+            Err(err) if err.sqlite_error_code() == Some(ffi::ErrorCode::ReadOnly) => {
+                ctx.conn.execute_batch("BEGIN DEFERRED")?;
+            }
+            begun => begun?,
+        }
+        ("COMMIT", "ROLLBACK")
+    } else {
+        ctx.conn.execute_batch("SAVEPOINT rowx_script")?;
+        (
+            "RELEASE rowx_script",
+            "ROLLBACK TO rowx_script; RELEASE rowx_script",
+        )
+    };
+    let outcome = guarded(ctx, TxnControl::TransactionsAndSavepoints, |preparing| {
+        run_counted(ctx, sql, preparing)
+    })
+    .map_err(Error::from)
+    .and_then(|(outcome, denied)| {
+        if denied {
+            return Err(Error::Interface(
+                "a script may not begin, end or savepoint a transaction; use transaction()"
+                    .to_owned(),
+            ));
+        }
+        let counts = outcome?;
+        if ctx.shared.is_cancelled() {
+            return Err(interrupted());
+        }
+        ctx.conn.execute_batch(commit)?;
+        Ok(counts)
+    });
+    if outcome.is_err() {
+        // SQLite may have rolled everything back itself, which leaves nothing to undo
+        let undone = (0..UNDO_ATTEMPTS)
+            .any(|_| ctx.conn.is_autocommit() || ctx.conn.execute_batch(undo).is_ok());
+        if !undone {
+            ctx.state.mark_broken();
+        }
+    }
+    outcome
+}
+
+fn run_counted(ctx: &Ctx, sql: &str, preparing: &AtomicBool) -> Result<Vec<u64>, Error> {
+    let mut batch = StatementBatch::new(&ctx.conn, sql);
+    let mut counts = Vec::new();
+    loop {
+        // an interrupt between two statements is lost, so the flag is what stops the script there
+        if ctx.shared.is_cancelled() {
+            return Err(interrupted());
+        }
+        preparing.store(true, Ordering::Relaxed);
+        let next = batch.next();
+        preparing.store(false, Ordering::Relaxed);
+        let Some(mut stmt) = next? else {
+            return Ok(counts);
+        };
+        if stmt.column_count() > 0 {
+            return Err(Error::Interface(
+                "a statement in the script returns rows; run it with fetch or stream".to_owned(),
+            ));
+        }
+        // an unbound parameter would silently be NULL
+        if stmt.parameter_count() > 0 {
+            return Err(Error::Interface("a script takes no parameters".to_owned()));
+        }
+        counts.push(step_counted(ctx, &mut stmt)?);
+    }
+}
+
+// steps a bound statement that returns no rows, under the statement timeout
+fn step_counted(ctx: &Ctx, stmt: &mut Statement<'_>) -> Result<u64, Error> {
+    // The clock starts right before the step: `sqlite3_interrupt` with no statement running is a no-op
+    // that the first step clears, so an interrupt fired during prepare or bind would be lost.
+    let armed = ctx.timer.as_ref().map(Timer::arm);
+    let total = ctx.conn.total_changes();
+    let changed = stmt.raw_execute();
+    drop(armed);
+    let changed = changed?;
+    // `sqlite3_changes` keeps the count of the last INSERT, UPDATE or DELETE, so a statement that changed
+    // nothing (DDL, a `DELETE` that matched no row) must not report a stale one
+    let changed = if ctx.conn.total_changes() == total {
+        0
+    } else {
+        changed
+    };
+    u64::try_from(changed).map_err(|_| Error::Interface("negative change count".to_owned()))
+}
+
+fn run_migration(
     conn: &rusqlite::Connection,
     sql: &str,
     preparing: &AtomicBool,

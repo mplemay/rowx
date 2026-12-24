@@ -67,7 +67,7 @@ The native module is `rowx_postgres._core`. Value types live in `rowx_postgres`.
 | Q1 | `one`, `optional`, `all`, `fetch` and `execute`; a hard rename of `fetch_one`/`fetch_all`, with no aliases | sqlx's operation set under shorter names; 0.1.0 is unreleased |
 | Q2 | `one` returns the first row; extra rows are not an error | Matches sqlx `fetch_one` |
 | Q3 | `execute` returns `QueryResult(rows_affected)`, with no command tag | Room for more metadata; tokio-postgres doesn't expose the tag |
-| Q4 | No `many`/`fetch_many`; `RowStream.result` carries the `QueryResult` | Postgres prepares one statement at a time; sqlx deprecated `fetch_many` (launchbadge/sqlx#3108) |
+| Q4 | No `many`/`fetch_many`; `RowStream.result` carries the `QueryResult`; **amended (#300):** `query_unchecked.execute_script` runs a script over the simple protocol (SQLite: statement by statement, in one transaction) and returns a count for each statement, no rows | Postgres prepares one statement at a time; sqlx deprecated `fetch_many` (launchbadge/sqlx#3108); typed rows over the text protocol would need a second set of codecs |
 | Q5 | `fetch` returns an async iterator that is also an optional async context manager; the claim happens at the first `__anext__` | Plain `async for` stays simple; a stream that is never iterated holds nothing |
 | Q6 | Early exit drains; only task cancellation sends a CancelRequest | sqlx drains to `ReadyForQuery`; a cancel would roll back `… RETURNING` DML |
 | Q7 | `optional` on a nullable scalar is documented, not checked | asyncpg `fetchval` and SQLAlchemy `scalar_one_or_none` behave the same |
@@ -109,7 +109,7 @@ The native module is `rowx_postgres._core`. Value types live in `rowx_postgres`.
 | # | Topic | Decision | Why |
 |---|---|---|---|
 | T1 | Target | The set sqlx's `query!` type-checks, as built-in codecs. Records, multiranges, `xml`, `tsvector`, `pg_lsn`, `xid`, `reg*` and `jsonpath` stay unsupported | Bounded scope; records need named row types |
-| T2 | Roadmap item 6 | Ranges, `inet` and `money` become built-in. Overrides and user codecs for domains and composites stay deferred | Built-ins need no override API |
+| T2 | Roadmap item 6 | Ranges, `inet` and `money` become built-in. Type overrides (`AS "col: T"`) and user codecs are **rejected** ([#302](https://github.com/mplemay/rowx/issues/302)): a `NewType` or a `StrEnum` goes in the row type, and a conversion is code on the row | The row type already says what a column becomes; the checker never imports code, so it could only trust a codec's annotations |
 | T3 | `inet`, `cidr` leaves | `IPv4Interface \| IPv6Interface` and `IPv4Network \| IPv6Network`, each one leaf and the only multi-member unions the grammar admits | The stdlib already models both; no new address type |
 | T4 | `macaddr`, `macaddr8` | `str`, lower case, colon separated. `macaddr8` is beyond sqlx | No stdlib type |
 | T5 | Ranges | Historical home `rowx.postgres.Range[T]`. Current home `rowx_postgres.Range[T]`, a frozen dataclass modelled on psycopg; `T` is checked against the subtype; arrays of ranges included | Needs bounds, inclusivity and empty |

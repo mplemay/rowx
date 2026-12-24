@@ -1,4 +1,5 @@
 import asyncio
+import re
 import sys
 import types
 from dataclasses import dataclass, field
@@ -8,8 +9,8 @@ from typing import TYPE_CHECKING, Final, cast
 
 import pytest
 import rowx_postgres._core as core_postgres
-from rowx_core._rowplan import row_plan
-from rowx_core.errors import InterfaceError
+from rowx_core._rowplan import ColumnFlag, row_plan
+from rowx_core.errors import DecodeError, InterfaceError
 from rowx_postgres import Connection, connect
 from rowx_postgres.__tests__.conformance.row_types import (
     IMPORTED_TYPE_VARIABLE_CASES,
@@ -34,13 +35,13 @@ type Evaluate = Callable[[str], object]
 
 @dataclass(slots=True)
 class FakeImpl:
-    fetches: list[tuple[list[int] | None, bool, int | None, object]] = field(default_factory=list)
+    fetches: list[tuple[list[ColumnFlag] | None, bool, int | None, object]] = field(default_factory=list)
 
     async def _fetch(
         self,
         _sql: str,
         _params: list[object],
-        mask: list[int] | None,
+        mask: list[ColumnFlag] | None,
         scalar: bool,  # ruff: ignore[boolean-annotated-positional-parameter]
         _limit_one: bool,  # ruff: ignore[boolean-annotated-positional-parameter]
         arity: int | None,
@@ -48,6 +49,10 @@ class FakeImpl:
     ) -> list[object]:
         self.fetches.append((mask, scalar, arity, shape))
         return []
+
+
+def _bits(flag: ColumnFlag) -> int:
+    return flag if isinstance(flag, int) else flag[0]
 
 
 @pytest.fixture
@@ -78,7 +83,8 @@ def fetch_plan(t: object) -> Plan | NamedPlan:
     assert mask is not None
     assert arity is not None
     # bit 0 of each flag is the nullability the table lists
-    return ("scalar" if scalar else "tuple", arity, tuple(bool(flag & 1) for flag in mask))
+    # a `StrEnum` column carries its members beside the bits
+    return ("scalar" if scalar else "tuple", arity, tuple(bool(_bits(flag) & 1) for flag in mask))
 
 
 @pytest.mark.parametrize(("source", "expected", "_verdict"), ROWS)
@@ -199,3 +205,90 @@ def test_module_cases(
     finally:
         for filename in files:
             sys.modules.pop(filename.removesuffix(".py"), None)
+
+
+@pytest.mark.db
+def test_a_newtype_row_keeps_the_value_the_driver_built(schema: str, evaluate: Evaluate) -> None:
+    source = "UserId = NewType('UserId', int)\n@dataclass\nclass T:\n    id: UserId\n    ids: list[UserId]\n    no: UserId | None"
+    t = evaluate(source)
+
+    async def body() -> object:
+        async with await connect(schema) as conn:
+            return await query[t](t"SELECT 1 AS id, ARRAY[2, 3]::int[] AS ids, NULL::int AS no").one(conn)  # ty: ignore[invalid-type-form]
+
+    row = asyncio.run(body())
+    assert (row.id, row.ids, row.no) == (1, [2, 3], None)  # ty: ignore[missing-attribute]
+    assert type(row.id) is int  # ty: ignore[missing-attribute]
+
+
+MOOD_SOURCE: Final[str] = (
+    "class Mood(StrEnum):\n    SAD = 'sad'\n    OK = auto()\n    HAPPY = 'happy'\n"
+    "@dataclass\nclass Row:\n    a: Mood | None\n    b: list[Mood]\n"
+    "class Model(BaseModel):\n    a: Mood\n"
+    "T = Mood, Row, Model"
+)
+
+
+@pytest.mark.db
+def test_a_str_enum_row_holds_the_members(schema: str, evaluate: Evaluate) -> None:
+    mood, row, model = cast("tuple[type, type, type]", evaluate(MOOD_SOURCE))
+    scalar = query[mood](t"SELECT 'ok'::mood")  # ty: ignore[invalid-type-form]
+
+    async def body() -> list[object]:
+        async with await connect(schema) as conn:
+            return [
+                await scalar.one(conn),
+                await query[tuple[mood, mood | None, int]](t"SELECT 'sad'::mood, NULL::mood, 1").one(conn),  # ty: ignore[invalid-type-form]
+                await query[row](t"SELECT NULL::mood AS a, ARRAY['happy', 'sad']::mood[] AS b").one(conn),  # ty: ignore[invalid-type-form]
+                await query[model](t"SELECT 'happy'::mood AS a").one(conn),  # ty: ignore[invalid-type-form]
+                [item async for item in scalar.fetch(conn)],
+            ]
+
+    value, pair, built, validated, streamed = asyncio.run(body())
+    members = mood.__members__  # ty: ignore[missing-attribute]
+    assert value is members["OK"]
+    assert pair == (members["SAD"], None, 1)
+    assert cast("tuple[object, ...]", pair)[0] is members["SAD"]
+    assert built == row(None, [members["HAPPY"], members["SAD"]])
+    assert cast("object", built.b[0]) is members["HAPPY"]  # ty: ignore[missing-attribute]
+    assert validated.a is members["HAPPY"]  # ty: ignore[missing-attribute]
+    assert streamed == [members["OK"]]
+
+
+@pytest.mark.db
+@pytest.mark.parametrize(
+    ("sql", "message"),
+    [
+        (t"SELECT 'ok'::text", "but the column type is text; annotate `str`"),
+        (t"SELECT 1", "but the column type is int4; annotate `str`"),
+        (t"SELECT 'ok'::mood", "`Mood` has no member for the label 'ok' of the enum \"mood\""),
+    ],
+)
+def test_a_str_enum_row_rejects_what_it_cannot_read(
+    schema: str, evaluate: Evaluate, sql: Template, message: str
+) -> None:
+    mood = evaluate("class Mood(StrEnum):\n    SAD = 'sad'\nT = Mood")
+
+    async def body() -> None:
+        async with await connect(schema) as conn:
+            await query[mood](sql).one(conn)  # ty: ignore[invalid-type-form]
+
+    with pytest.raises(DecodeError, match=re.escape(message)):
+        asyncio.run(body())
+
+
+@pytest.mark.db
+def test_a_label_added_while_connected_is_read(schema: str, evaluate: Evaluate) -> None:
+    mood = evaluate("class Mood(StrEnum):\n    SAD = 'sad'\n    CALM = 'calm'\nT = Mood")
+    read = query[mood](t"SELECT c FROM feeling")  # ty: ignore[invalid-type-form]
+
+    async def body() -> list[object]:
+        async with await connect(schema) as conn:
+            await query(t"CREATE TABLE feeling (c mood)").execute(conn)
+            await query(t"INSERT INTO feeling VALUES ('sad')").execute(conn)
+            before = await read.one(conn)
+            await query(t"ALTER TYPE mood ADD VALUE 'calm'").execute(conn)
+            await query(t"UPDATE feeling SET c = 'calm'").execute(conn)
+            return [before, await read.one(conn)]
+
+    assert asyncio.run(body()) == ["sad", "calm"]

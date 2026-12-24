@@ -6,8 +6,8 @@ import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-import psycopg
 import pytest
+from rowx_postgres.__tests__.integration.check.harness import scratch_databases_of
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -50,8 +50,11 @@ def commit(root: Path, source: str, migration: str) -> str:
     return git(root, "rev-parse", "HEAD")
 
 
-def run_compat(root: Path, base: str, head: str, dsn: str | None = None) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true]
+# the process id is recorded in `pids` so the caller can name the scratch databases that process made
+def run_compat(
+    root: Path, base: str, head: str, dsn: str | None = None, pids: list[int] | None = None
+) -> subprocess.CompletedProcess[str]:
+    proc = subprocess.Popen(  # ruff: ignore[subprocess-without-shell-equals-true]
         [
             str(Path(sys.executable).parent / "rowx"),
             "check-compat",
@@ -63,10 +66,14 @@ def run_compat(root: Path, base: str, head: str, dsn: str | None = None) -> subp
             dsn or os.environ["ROWX_TEST_DSN"],
         ],
         cwd=root,
-        capture_output=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
-        check=False,
     )
+    if pids is not None:
+        pids.append(proc.pid)
+    out, err = proc.communicate()
+    return subprocess.CompletedProcess(proc.args, proc.returncode, out, err)
 
 
 ROLLOUT_NAMES = ("base_sql", "head_sql", "base_source", "head_source", "status", "direction")
@@ -219,12 +226,9 @@ def test_incomplete_runs(tmp_path: Path, schema: str, source: str, migration: st
     (tmp_path / "pyproject.toml").write_text("[tool.rowx.migrate]\n", encoding="utf-8")
     (tmp_path / "migrations").mkdir()
     revision = commit(tmp_path, source, migration)
-    with psycopg.connect(os.environ["ROWX_TEST_DSN"], autocommit=True) as conn:
-        before = set(conn.execute("SELECT datname FROM pg_database WHERE datname LIKE 'rowx\\_check\\_%'").fetchall())
-    result = run_compat(tmp_path, revision, revision)
-    with psycopg.connect(os.environ["ROWX_TEST_DSN"], autocommit=True) as conn:
-        after = set(conn.execute("SELECT datname FROM pg_database WHERE datname LIKE 'rowx\\_check\\_%'").fetchall())
-    assert after == before
+    pids: list[int] = []
+    result = run_compat(tmp_path, revision, revision, pids=pids)
+    assert scratch_databases_of(os.environ["ROWX_TEST_DSN"], pids[0]) == set()
     assert result.returncode == 2, result.stdout + result.stderr
     assert expected in result.stdout + result.stderr
     assert "compatible checked subset" not in result.stdout
@@ -239,14 +243,11 @@ def test_cleanup_after_second_schema_fails(tmp_path: Path, schema: str) -> None:
     source = "from rowx import query\nquery[int](t'SELECT 1')"
     base = commit(tmp_path, source, "SELECT 1")
     head = commit(tmp_path, source, "SELECT nonexistent_function()")
-    with psycopg.connect(os.environ["ROWX_TEST_DSN"], autocommit=True) as conn:
-        before = set(conn.execute("SELECT datname FROM pg_database WHERE datname LIKE 'rowx\\_check\\_%'").fetchall())
-    result = run_compat(tmp_path, base, head)
-    with psycopg.connect(os.environ["ROWX_TEST_DSN"], autocommit=True) as conn:
-        after = set(conn.execute("SELECT datname FROM pg_database WHERE datname LIKE 'rowx\\_check\\_%'").fetchall())
+    pids: list[int] = []
+    result = run_compat(tmp_path, base, head, pids=pids)
     assert result.returncode == 2
     assert head in result.stderr
-    assert after == before
+    assert scratch_databases_of(os.environ["ROWX_TEST_DSN"], pids[0]) == set()
 
 
 @pytest.mark.server(needs="create-database")
@@ -392,3 +393,51 @@ def test_embedded_compat_reports_a_failing_migration_like_a_server_and_leaves_no
     assert "the migrations failed on the scratch database" in result.stderr
     assert "rxe-" not in result.stdout + result.stderr
     assert "compatible checked subset" not in result.stdout
+
+
+SITE_PACKAGES = ".venv/lib/python3.14/site-packages"
+USER = "from dataclasses import dataclass\n@dataclass\nclass User:\n    x: int\n"
+USER_QUERY = "from rowx import query\nfrom acme import User\nquery[User](t'SELECT x FROM t')\n"
+
+
+def rooted_revision(root: Path, roots: tuple[str, ...], source: str, modules: tuple[str, ...]) -> str:
+    git(root, "init", "-q")
+    listed = ", ".join(f'"{entry}"' for entry in roots)
+    (root / "pyproject.toml").write_text(
+        f"[tool.rowx]\nresolution_roots = [{listed}]\n[tool.rowx.migrate]\n", encoding="utf-8"
+    )
+    (root / ".gitignore").write_text(".venv/\n", encoding="utf-8")
+    (root / "migrations").mkdir()
+    for module in modules:
+        (root / module).parent.mkdir(parents=True, exist_ok=True)
+        (root / module).write_text(USER, encoding="utf-8")
+    return commit(root, source, "CREATE TABLE t (x int NOT NULL)")
+
+
+@embedded_only
+@pytest.mark.parametrize(
+    ("source", "status", "verdict"),
+    [
+        ("from rowx import query\nquery[int](t'SELECT x FROM t')\n", 0, "compatible checked subset"),
+        (USER_QUERY, 2, "incomplete: own-schema checks did not establish complete coverage"),
+    ],
+)
+def test_an_untracked_resolution_root_is_absent_from_a_revision(
+    tmp_path: Path, source: str, status: int, verdict: str
+) -> None:
+    # the root exists in the working tree, which a revision is not read from
+    revision = rooted_revision(tmp_path, (SITE_PACKAGES,), source, (f"{SITE_PACKAGES}/acme.py",))
+    result = run_compat(tmp_path, revision, revision, "embedded://")
+    assert result.returncode == status, result.stdout + result.stderr
+    assert verdict in result.stdout
+    assert ("`acme.User` is defined outside the project" in result.stdout) == (status == 2)
+    assert "loading revision" not in result.stderr
+
+
+@embedded_only
+def test_a_shadowed_source_does_not_count_against_compatibility(tmp_path: Path) -> None:
+    revision = rooted_revision(tmp_path, ("one", "two"), USER_QUERY, ("one/acme.py", "two/acme.py"))
+    result = run_compat(tmp_path, revision, revision, "embedded://")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "compatible checked subset" in result.stdout
+    assert "source-shadow" not in result.stdout

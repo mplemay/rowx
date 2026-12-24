@@ -10,6 +10,8 @@ from rowx_core.errors import InterfaceError
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+    from rowx_core._rowplan import ColumnFlag
+
 
 class FakeConn:
     def __init__(self, name: str) -> None:
@@ -20,7 +22,7 @@ class FakeConn:
         self,
         sql: str,
         params: list[object],
-        mask: Sequence[int] | None,
+        mask: Sequence[ColumnFlag] | None,
         scalar: bool,  # ruff: ignore[boolean-annotated-positional-parameter]
         arity: int | None,
         batch_size: int,
@@ -275,7 +277,7 @@ class NativePool:
         self,
         sql: str,
         params: list[object],  # ruff: ignore[unused-method-parameter]
-        mask: Sequence[int] | None,  # ruff: ignore[unused-method-parameter]
+        mask: Sequence[ColumnFlag] | None,  # ruff: ignore[unused-method-parameter]
         scalar: bool,  # ruff: ignore[unused-method-parameter, boolean-annotated-positional-parameter]
         limit_one: bool,  # ruff: ignore[unused-method-parameter, boolean-annotated-positional-parameter]
         arity: int | None,  # ruff: ignore[unused-method-parameter]
@@ -288,7 +290,7 @@ class NativePool:
         self,
         sql: str,
         params: list[object],  # ruff: ignore[unused-method-parameter]
-        mask: Sequence[int] | None,  # ruff: ignore[unused-method-parameter]
+        mask: Sequence[ColumnFlag] | None,  # ruff: ignore[unused-method-parameter]
         scalar: bool,  # ruff: ignore[unused-method-parameter, boolean-annotated-positional-parameter]
         arity: int | None,  # ruff: ignore[unused-method-parameter]
         batch_size: int,  # ruff: ignore[unused-method-parameter]
@@ -300,6 +302,10 @@ class NativePool:
     async def _execute(self, sql: str, params: list[object]) -> int:  # ruff: ignore[unused-method-parameter]
         self.events.append(f"execute {sql}")
         return 1
+
+    async def _execute_script(self, sql: str) -> list[int]:
+        self.events.append(f"script {sql}")
+        return [1]
 
 
 type Conn = BaseConnection[NativeConn, object]
@@ -539,10 +545,11 @@ def test_queries_go_straight_to_the_native_pool_without_hooks() -> None:
     async def body() -> None:
         assert await pool._fetch(*FETCH_ARGS) == [1]
         assert await pool._execute("e", []) == 1
+        assert await pool._execute_script("x") == [1]
         pool._stream(*STREAM_ARGS)
 
     asyncio.run(body())
-    assert native.events == ["fetch f None", "execute e", "stream s"]
+    assert native.events == ["fetch f None", "execute e", "script x", "stream s"]
 
 
 def test_queries_go_through_a_checked_out_connection_with_hooks() -> None:
@@ -553,8 +560,16 @@ def test_queries_go_through_a_checked_out_connection_with_hooks() -> None:
         assert await pool._fetch(*FETCH_ARGS) == [1]
         # the result comes from the checked-out connection (`FakeNative`), not from the native pool, which would give 1
         assert await pool._execute("e", []) == FakeNative.EXECUTE_RESULT
+        assert await pool._execute_script("x") == [FakeNative.EXECUTE_RESULT]
         assert isinstance(pool._stream(*STREAM_ARGS), BasePooledStream)
 
     asyncio.run(body())
     # a stream checks out only on its first batch
-    assert native.events == ["acquire None", "release n1 True", "acquire None", "release n2 True"]
+    assert native.events == [
+        "acquire None",
+        "release n1 True",
+        "acquire None",
+        "release n2 True",
+        "acquire None",
+        "release n3 True",
+    ]

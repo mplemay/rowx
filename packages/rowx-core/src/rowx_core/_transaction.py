@@ -11,7 +11,7 @@ if TYPE_CHECKING:
 
     from rowx_core._connection import BaseConnection, NativeConnection
     from rowx_core._executor import StreamHandle
-    from rowx_core._rowplan import ShapeSpec
+    from rowx_core._rowplan import ColumnFlag, ShapeSpec
     from rowx_core._template import Compiler
 
 
@@ -105,7 +105,7 @@ class BaseTransaction[I: NativeConnection[Any], S]:
         self,
         sql: str,
         params: list[object],
-        mask: Sequence[int] | None,
+        mask: Sequence[ColumnFlag] | None,
         scalar: bool,  # ruff: ignore[boolean-annotated-positional-parameter]
         limit_one: bool,  # ruff: ignore[boolean-annotated-positional-parameter]
         arity: int | None,
@@ -119,7 +119,7 @@ class BaseTransaction[I: NativeConnection[Any], S]:
         self,
         sql: str,
         params: list[object],
-        mask: Sequence[int] | None,
+        mask: Sequence[ColumnFlag] | None,
         scalar: bool,  # ruff: ignore[boolean-annotated-positional-parameter]
         arity: int | None,
         batch_size: int,
@@ -131,6 +131,10 @@ class BaseTransaction[I: NativeConnection[Any], S]:
     async def _execute(self, sql: str, params: list[object]) -> int:
         self._check_active()
         return await self._conn._execute(sql, params)  # ruff: ignore[private-member-access]
+
+    async def _execute_script(self, sql: str) -> list[int]:
+        self._check_active()
+        return await self._conn._execute_script(sql)  # ruff: ignore[private-member-access]
 
     @property
     def closed(self) -> bool:

@@ -1,6 +1,7 @@
 import asyncio
 import os
 import sys
+import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
@@ -8,10 +9,12 @@ from dataclasses import dataclass
 from hashlib import sha256
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
+from secrets import token_hex
 from typing import TYPE_CHECKING, Any, Final, NoReturn, Protocol
 
 import pytest
-from rowx_core.errors import DatabaseError, InterfaceError, MigrateError
+from rowx_core import query_unchecked
+from rowx_core.errors import DatabaseError, InterfaceError, MigrateError, MigrationFailedError
 
 from rowx._backend import BackendMissing, UnsupportedSchemeError, backend_for
 from rowx.check.config import DEFAULT_MIGRATE_TABLE, ConfigError, load_config
@@ -34,6 +37,9 @@ DATABASE_URL_ENV_INI: Final[str] = "rowx_database_url_env"
 MIGRATIONS_INI: Final[str] = "rowx_migrations"
 REQUIRE_DATABASE_INI: Final[str] = "rowx_require_database"
 INTERRUPT_START_WAIT: Final[float] = 5.0
+FIXTURES_MARKER: Final[str] = "rowx_fixtures"
+FIXTURES_DIRECTORY: Final[str] = "fixtures"
+FIXTURES_TABLE_PREFIX: Final[str] = "_rowx_fixtures_"
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
@@ -51,6 +57,13 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         action="store_true",
         default=False,
         help="keep this project's stale rowx_tpl_* template databases instead of dropping them when a new one is built",
+    )
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    config.addinivalue_line(
+        "markers",
+        f"{FIXTURES_MARKER}(*files): SQL files loaded, in order, into the test's own database before the test body",
     )
 
 
@@ -223,15 +236,90 @@ def rowx_template(request: pytest.FixtureRequest) -> Iterator[Session]:
         blocking(hold.close())
 
 
+@dataclass(slots=True, kw_only=True, frozen=True)
+class SqlFixture:
+    path: Path
+    sql: bytes
+
+
+def fixture_path(directory: Path, name: str) -> Path:
+    # a bare name (no directory part and no `.sql`) is `fixtures/<name>.sql`; anything else is a path as written
+    if Path(name).name == name and not name.endswith(".sql"):
+        return directory / FIXTURES_DIRECTORY / f"{name}.sql"
+    return directory / name
+
+
+# every marker counts, outermost node first (package, module, class, function); markers on one node keep pytest's own
+# order, in which stacked decorators run from the bottom up
+def fixture_names(item: pytest.Item) -> list[str]:
+    names: list[str] = []
+    for node in item.listchain():
+        for marker in node.own_markers:
+            if marker.name != FIXTURES_MARKER:
+                continue
+            if marker.kwargs or not marker.args or not all(isinstance(name, str) and name for name in marker.args):
+                pytest.fail(f"rowx: {item.nodeid}: {FIXTURES_MARKER} takes one or more file names", pytrace=False)
+            names.extend(marker.args)
+    return names
+
+
+# read before the database is cloned, so a file that is wrong costs nothing
+def read_fixtures(item: pytest.Item) -> tuple[SqlFixture, ...]:
+    found: list[SqlFixture] = []
+    for name in fixture_names(item):
+        path = fixture_path(item.path.parent, name)
+        try:
+            sql = path.read_bytes()
+            sql.decode()
+        except FileNotFoundError:
+            pytest.fail(f"rowx: {item.nodeid}: no SQL fixture file {path} (declared as {name!r})", pytrace=False)
+        except (OSError, UnicodeDecodeError) as error:
+            pytest.fail(f"rowx: {item.nodeid}: could not read the SQL fixture file {path}: {error}", pytrace=False)
+        found.append(SqlFixture(path=path, sql=sql))
+    return tuple(found)
+
+
+async def load_fixtures(provisioner: Provisioner, url: str, directory: Path) -> None:
+    # a new name each time, so it is never the project's own history table or one its migrations created
+    table = f"{FIXTURES_TABLE_PREFIX}{token_hex(8)}"
+    # the migrator is what already runs a file of many statements on every backend
+    await backend_for(url).migrations(url, directory, table=table).run_on(url)
+    # the history table is only the migrator's bookkeeping, so the test never sees it
+    conn = await provisioner.connect(url)
+    try:
+        await query_unchecked[tuple[()]](t"DROP TABLE {table:ident}").execute(conn)
+    finally:
+        await conn.close()
+
+
+def apply_fixtures(session: Session, url: str, fixtures: Sequence[SqlFixture], nodeid: str) -> None:
+    with tempfile.TemporaryDirectory(prefix="rowx-fixtures-") as staging:
+        # the version is the declared position, which is the order the migrator runs them in
+        for number, fixture in enumerate(fixtures, start=1):
+            (Path(staging) / f"{number}_fixture.sql").write_bytes(fixture.sql)
+        try:
+            blocking(load_fixtures(session.provisioner, url, Path(staging)))
+        except MigrationFailedError as error:
+            path = fixtures[error.version - 1].path
+            fail(f"rowx: {nodeid}: the SQL fixture {path} failed: {error.error}", session.server_dsn)
+        except (MigrateError, DatabaseError, InterfaceError, OSError, ValueError) as error:
+            paths = ", ".join(str(fixture.path) for fixture in fixtures)
+            fail(f"rowx: {nodeid}: could not load the SQL fixtures {paths}: {error}", session.server_dsn)
+
+
 @pytest.fixture
-def rowx_database_url(rowx_template: Session) -> Iterator[str]:
+def rowx_database_url(request: pytest.FixtureRequest, rowx_template: Session) -> Iterator[str]:
     server_dsn = rowx_template.server_dsn
+    fixtures = read_fixtures(request.node)
     try:
         name = blocking(rowx_template.provisioner.clone(rowx_template.template, rowx_template.project))
     except (DatabaseError, InterfaceError, OSError, ValueError) as error:
         fail(f"rowx: could not clone the template database: {error}", server_dsn)
     try:
-        yield rowx_template.provisioner.with_database(name)
+        url = rowx_template.provisioner.with_database(name)
+        if fixtures:
+            apply_fixtures(rowx_template, url, fixtures, request.node.nodeid)
+        yield url
     finally:
         try:
             blocking(rowx_template.provisioner.drop(name))

@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Final
 
 import pytest
-from rowx_postgres.__tests__.conformance.row_types import PRELUDE, ROWS, UNKNOWN_NAMES
+from rowx_postgres.__tests__.conformance.row_types import NEWTYPE_ROWS, PRELUDE, ROWS, UNKNOWN_NAMES
 from rowx_postgres._backend import load
 
 from rowx.check.discover import discover_file
@@ -91,6 +91,8 @@ PACKAGE_CASES: Final[list[PackageCase]] = [
 
 def _render_elem(elem: Elem) -> str:
     match elem.leaf:
+        case "StrEnum" if elem.enum is not None:
+            base = elem.enum.name
         case "any":
             return "Any"
         case "none":
@@ -260,6 +262,9 @@ def test_conformance_row_matches_type_checker(
         assert isinstance(resolved, RowType)
         assert key not in outcome.errors
         revealed = outcome.reveals[key]
+        if row in NEWTYPE_ROWS:
+            # a type checker keeps the `NewType` name where rowx resolves its base, so only its acceptance is compared
+            return
         # mypy reveals a TypedDict by its keys and a NamedTuple by its elements, and not by their names
         if resolved.form == "dict" and checker == "mypy":
             # and drops the arguments of a generic one

@@ -1,10 +1,9 @@
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 from typing import TYPE_CHECKING, Final, Literal
 
 from rowx_core.errors import InterfaceError, MigrationFailedError
-from rowx_core.migrations import Migration, MigrationResult, MigrationStatus
+from rowx_core.migrations import Migration, MigrationResult, MigrationStatus, migration_source
 
 from rowx_postgres._connection import Connection
 from rowx_postgres._core import Migrator as MigratorImpl
@@ -13,7 +12,9 @@ from rowx_postgres._transaction import Transaction
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable
+    from importlib.resources.abc import Traversable
     from os import PathLike
+    from pathlib import Path
 
     from rowx_postgres._core import (
         Connection as ConnectionImpl,
@@ -81,7 +82,7 @@ async def call[T](executor: Connection | Pool, start: Callable[[ConnectionImpl |
 class Migrator:
     def __init__(  # ruff: ignore[too-many-parameters]
         self,
-        path: str | PathLike[str],
+        path: str | PathLike[str] | Traversable,
         /,
         *,
         table: str = DEFAULT_TABLE,
@@ -93,11 +94,10 @@ class Migrator:
         if isinstance(create_schemas, str):
             msg = "create_schemas must be an iterable of schema names, not a string"
             raise TypeError(msg)
-        # resolved against the cwd now, so a later chdir doesn't change what `path` names
-        self._path = Path(path).absolute()
+        self._path, source = migration_source(path)
         # reads and validates the files and the table name; no database IO
         self._impl = MigratorImpl(
-            Path(path),
+            source,
             table,
             list(create_schemas),
             locking,

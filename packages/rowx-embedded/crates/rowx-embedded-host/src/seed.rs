@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use oliphaunt_wasix::{DatabaseStorage, Oliphaunt};
 use serde_json::json;
 
+use crate::cache;
 use crate::error::{HostError, Result};
 use crate::runtime;
 use crate::snapshot::{Header, sha256_hex};
@@ -155,15 +156,15 @@ pub fn pack_pgdata(pgdata: &Path) -> Result<(Vec<u8>, ArchiveStats)> {
 fn derive(payload: &[u8], work: &Path) -> Result<Seed> {
     let db_dir = work.join("db");
     Oliphaunt::restore(&db_dir, payload)?;
-    let mut db = Oliphaunt::builder()
+    let builder = Oliphaunt::builder()
         .extensions(runtime::extensions())
         .startup_gucs(
             runtime::FAST_GUCS
                 .iter()
                 .map(|(k, v)| ((*k).to_owned(), (*v).to_owned())),
         )
-        .storage(DatabaseStorage::Directory(db_dir.clone()))
-        .open()?;
+        .storage(DatabaseStorage::Directory(db_dir.clone()));
+    let mut db = cache::guarded(false, || builder.open())?;
     db.close()?;
     let pgdata = find_pgdata(&db_dir)
         .ok_or_else(|| HostError::Engine("the restored cluster has no PG_VERSION".into()))?;

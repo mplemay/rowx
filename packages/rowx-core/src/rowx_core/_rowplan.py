@@ -7,6 +7,7 @@ import types
 import uuid
 from annotationlib import Format, get_annotations
 from dataclasses import MISSING, InitVar, dataclass, field, fields, is_dataclass
+from enum import Enum, EnumType, StrEnum
 from typing import (
     TYPE_CHECKING,
     Annotated,
@@ -16,6 +17,7 @@ from typing import (
     ForwardRef,
     Generic,
     Literal,
+    NewType,
     NotRequired,
     ParamSpec,
     Protocol,
@@ -67,6 +69,15 @@ NETWORK_PAIRS: Final[frozenset[frozenset[type]]] = frozenset(
 # the subtype leaves a range column can have
 RANGE_SUBTYPES: Final[frozenset[type]] = frozenset({int, decimal.Decimal, dt.date, dt.datetime})
 
+# a `StrEnum` column: the class name and the member of each value
+type EnumMembers = tuple[str, dict[str, object]]
+# what the driver is told about one column: the flags, with the members of a `StrEnum` column
+type ColumnFlag = int | tuple[int, str, dict[str, object]]
+
+# what a `StrEnum` may not override: each changes which strings are members or what a member's value is, which neither
+# the label lookup nor the checker follows
+ENUM_HOOKS: Final[tuple[str, ...]] = ("_generate_next_value_", "_new_member_", "__init__")
+
 type PlanKind = Literal["none", "scalar", "tuple", "named"]
 type RowForm = Literal["positional", "keyword", "dict", "validator"]
 type Matching = Literal["by_name", "positional"]
@@ -94,6 +105,12 @@ class FieldPlan:
     # `flags` is the value-class mask; bit 0 stays clear, and the driver mask is `int(nullable) | flags`
     flags: int
     required: bool
+    members: EnumMembers | None = field(default=None, compare=False)
+
+
+def column_flag(nullable: bool, flags: int, members: EnumMembers | None) -> ColumnFlag:  # ruff: ignore[boolean-annotated-positional-parameter]
+    bits = int(nullable) | flags
+    return bits if members is None else (bits, *members)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -115,6 +132,8 @@ class RowPlan:
     nullable_mask: tuple[bool, ...]
     # registered value-class flags; excluded from equality, same as the shape
     class_flags: tuple[int, ...] = field(default=(), compare=False)
+    # the members of each `StrEnum` column
+    members: tuple[EnumMembers | None, ...] = field(default=(), compare=False)
     # a named plan only
     fields: tuple[FieldPlan, ...] = ()
     form: RowForm | None = None
@@ -124,10 +143,11 @@ class RowPlan:
     shape: ShapeSpec | None = field(default=None, compare=False)
 
     @property
-    def flags(self) -> list[int]:
-        # one int per column for the driver: bit 0 is nullable, the rest come from the value class
+    def flags(self) -> list[ColumnFlag]:
+        # one per column for the driver: bit 0 is nullable, the rest come from the value class
         spans = self.class_flags or (0,) * len(self.nullable_mask)
-        return [int(null) | span for null, span in zip(self.nullable_mask, spans, strict=True)]
+        members = self.members or (None,) * len(self.nullable_mask)
+        return list(map(column_flag, self.nullable_mask, spans, members, strict=True))
 
 
 NO_ROWS: Final[RowPlan] = RowPlan(kind="none", arity=0, nullable_mask=())
@@ -160,7 +180,7 @@ def _alias_value(t: TypeAliasType) -> object:
 def _type_text(t: object) -> str:
     if t is None or t is type(None) or t is Ellipsis:
         return "..." if t is Ellipsis else "None"
-    if isinstance(t, type | TypeAliasType | TypeVar):
+    if isinstance(t, type | TypeAliasType | TypeVar | NewType):
         return t.__name__
     origin, args = get_origin(t), get_args(t)
     if origin is Annotated:
@@ -214,18 +234,36 @@ def _expand(alias: TypeAliasType, t: object, args: tuple[object, ...]) -> object
     return _subst(_alias_value(alias), mapping)
 
 
-# `t` with its aliases and `Annotated` layers removed, and how many hops that took; a generic alias is substituted
-# through its own parameters, never `__value__[args]`
+# a `NewType` is its base at runtime, so only a leaf can be under one: the value of anything else would be built as
+# that base, which the name doesn't say
+def _is_newtype_base(t: object) -> bool:
+    origin = get_origin(t)
+    if origin is dict:
+        return _is_hstore(t)
+    if _is_subscripted_value(origin):
+        return True
+    return origin is None and isinstance(t, type) and _is_value_leaf(t)
+
+
+# `t` with its aliases, `Annotated` and `NewType` layers removed, and how many hops that took; a generic alias is
+# substituted through its own parameters, never `__value__[args]`
 def _unwrap_hops(t: object) -> tuple[object, int]:
+    newtype: NewType | None = None
     for hops in range(MAX_ALIAS_DEPTH + 1):
         origin = get_origin(t)
         if origin is Annotated:
             t = get_args(t)[0]
+        elif isinstance(t, NewType):
+            newtype = newtype or t
+            t = t.__supertype__
         elif isinstance(t, TypeAliasType):
             t = _expand(t, t, ())
         elif isinstance(origin, TypeAliasType):
             t = _expand(origin, t, get_args(t))
         else:
+            if newtype is not None and not _is_newtype_base(t):
+                why = f"`NewType` `{newtype.__name__}` is over `{_type_text(t)}`, which is not a supported leaf"
+                raise _reject(newtype, why)
             return t, hops
     msg = f"alias chain deeper than {MAX_ALIAS_DEPTH}"
     raise _reject(t, msg)
@@ -322,6 +360,35 @@ def _value_flags(t: object) -> int:
     return _leaf_flags(member)
 
 
+def _enum_members(t: object) -> EnumMembers | None:
+    # the lookup of the one `StrEnum` leaf, also inside lists; built once, as the plan is cached
+    members, _ = _flatten(_unwrap(t))
+    if len(members) != 1:
+        return None
+    (member,) = members
+    if get_origin(member) is list:
+        return _enum_members(get_args(member)[0])
+    if not (isinstance(member, type) and issubclass(member, StrEnum)):
+        return None
+    return member.__name__, {item._value_: item for item in member}
+
+
+def _enum_problem(t: type[StrEnum]) -> str | None:
+    if type(t) is not EnumType:
+        return "has a custom metaclass"
+    if not t.__members__:
+        return "has no members"
+    for base in t.__mro__[: t.__mro__.index(StrEnum)]:
+        if not issubclass(base, StrEnum):
+            return f"has the base `{base.__name__}`, which is not a `StrEnum`"
+        if "_missing_" in vars(base):
+            return "overrides `_missing_`, which rowx would not call"
+    for hook in ENUM_HOOKS:
+        if getattr(t, hook) is not getattr(StrEnum, hook):
+            return f"overrides `{'__new__' if hook == '_new_member_' else hook}`"
+    return None
+
+
 # the one dict leaf: an hstore, `dict[str, str | None]`
 def _is_hstore(t: object) -> bool:
     key, value = get_args(t)
@@ -346,6 +413,27 @@ def _not_derivable(t: object) -> InterfaceError:
     return _reject(t, "not derivable from the row type grammar")
 
 
+# an enum element is never nullable by itself
+def _enum_elem(t: type[Enum]) -> bool:
+    if not issubclass(t, StrEnum):
+        msg = f"`{t.__name__}` is an `Enum` that isn't a `StrEnum`; only `enum.StrEnum` subclasses are supported"
+        raise _reject(t, msg)
+    if (problem := _enum_problem(t)) is not None:
+        raise _reject(t, f"`{t.__name__}` {problem}")
+    return False
+
+
+# a class is a value leaf or a `StrEnum`, and neither is nullable by itself
+def _class_elem(t: type) -> bool:
+    if _is_value_leaf(t):
+        return False
+    if issubclass(t, Enum):
+        return _enum_elem(t)
+    if _named_form(t) is not None:
+        raise _reject(t, "a named row type is only allowed as the row, not inside a tuple, list, union or field")
+    raise _not_derivable(t)
+
+
 def _elem(t: object) -> bool:
     t = _unwrap(t)
     if _is_none(t) or t is Any or t is object:
@@ -366,10 +454,8 @@ def _elem(t: object) -> bool:
         if _unwrap(subtype) not in RANGE_SUBTYPES:
             raise _reject(t, "a range subtype must be int, Decimal, date or datetime")
         return False
-    if origin is None and isinstance(t, type) and _is_value_leaf(t):
-        return False
-    if isinstance(t, type) and _named_form(t) is not None:
-        raise _reject(t, "a named row type is only allowed as the row, not inside a tuple, list, union or field")
+    if isinstance(t, type):
+        return _class_elem(t)
     raise _not_derivable(t)
 
 
@@ -740,6 +826,7 @@ def _field_plan(t: type, type_name: str, spec: Spec, hints: dict[str, object]) -
         annotation = _unwrap_field(hints[spec.key])
         nullable = _elem(annotation)
         flags = _value_flags(annotation)
+        members = _enum_members(annotation)
     except _NameUnavailableError as err:
         msg = (
             f"{type_name}: field {spec.key!r} names {err.name!r}, which is not available at runtime; "
@@ -749,7 +836,9 @@ def _field_plan(t: type, type_name: str, spec: Spec, hints: dict[str, object]) -
     except InterfaceError as err:
         msg = f"{err} (field {spec.key!r} of {type_name})"
         raise InterfaceError(msg) from err
-    return FieldPlan(key=spec.key, names=spec.names, nullable=nullable, flags=flags, required=spec.required)
+    return FieldPlan(
+        key=spec.key, names=spec.names, nullable=nullable, flags=flags, required=spec.required, members=members
+    )
 
 
 def _named(t: type, kind: str, args: tuple[object, ...] | None = None) -> RowPlan:
@@ -782,6 +871,7 @@ def _named(t: type, kind: str, args: tuple[object, ...] | None = None) -> RowPla
         arity=len(fields),
         nullable_mask=tuple(f.nullable for f in fields),
         class_flags=tuple(f.flags for f in fields),
+        members=tuple(f.members for f in fields),
         fields=fields,
         form=form,
         matching=matching,
@@ -815,6 +905,7 @@ def _scalar(t: object) -> RowPlan:
         arity=1,
         nullable_mask=(_elem(t),),
         class_flags=(_value_flags(t),),
+        members=(_enum_members(t),),
     )
 
 
@@ -828,9 +919,10 @@ def _build(t: object) -> RowPlan:
             raise _reject(t, "a tuple needs fixed arity of at least 1")
         mask = tuple(_elem(a) for a in args)
         spans = tuple(_value_flags(a) for a in args)
-        return RowPlan(kind="tuple", arity=len(mask), nullable_mask=mask, class_flags=spans)
+        members = tuple(_enum_members(a) for a in args)
+        return RowPlan(kind="tuple", arity=len(mask), nullable_mask=mask, class_flags=spans, members=members)
     # the leaves come before the named forms, so a value class that is a dataclass stays a scalar
-    value_leaf = isinstance(t, type) and (_is_value_leaf(t) or _is_subscripted_value(t))
+    value_leaf = isinstance(t, type) and (_is_value_leaf(t) or _is_subscripted_value(t) or issubclass(t, Enum))
     if value_leaf or _is_subscripted_value(get_origin(t)):
         return _scalar(t)
     # a class reached through the full alias depth is one hop too deep, as the checker counts it

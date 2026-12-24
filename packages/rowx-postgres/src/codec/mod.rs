@@ -14,6 +14,7 @@ pub mod money;
 pub mod network;
 pub mod numeric;
 pub mod range;
+pub mod str_enum;
 pub mod temporal;
 pub mod temporal_enc;
 pub mod text;
@@ -24,6 +25,7 @@ use rowx_postgres::error::Error;
 use rowx_postgres::exec::Param;
 use rowx_postgres::types::{Matcher, TYPE_TABLE};
 use rowx_postgres::{Kind, Type};
+use rowx_py_core::row::Members;
 
 pub use extract::{PyParam, extract};
 
@@ -59,11 +61,19 @@ fn is_extension(ty: &Type) -> bool {
 /// # Errors
 /// `DecodeError` for an unsupported type or a malformed value.
 pub fn decode<'py>(py: Python<'py>, ty: &Type, raw: Option<&[u8]>) -> PyResult<Bound<'py, PyAny>> {
-    decode_with(py, ty, raw, false)
+    decode_with(py, ty, raw, Choice::default())
 }
 
-/// `as_span` is the annotation's choice for an `interval`, also inside an array: a lossless
-/// `rowx_postgres.Interval` instead of a `timedelta`.
+/// What the annotation picks for a column, also inside an array.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Choice<'a> {
+    // an `interval` is a lossless `rowx_postgres.Interval` instead of a `timedelta`
+    pub as_span: bool,
+    // an enum label is read as the `StrEnum` member with that value
+    pub members: Option<&'a Members>,
+}
+
+/// `decode`, with the annotation's choices.
 ///
 /// # Errors
 /// `DecodeError` for an unsupported type or a malformed value.
@@ -71,12 +81,19 @@ pub fn decode_with<'py>(
     py: Python<'py>,
     ty: &Type,
     raw: Option<&[u8]>,
-    as_span: bool,
+    choice: Choice<'_>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let Some(raw) = raw else {
         return Ok(py.None().into_bound(py));
     };
     let ty = resolve(ty);
+    let as_span = choice.as_span;
+    // an array hands the members to its elements
+    if let Some(members) = choice.members
+        && !matches!(ty.kind(), Kind::Array(_))
+    {
+        return str_enum::decode(py, ty, raw, members);
+    }
     match *ty {
         Type::BOOL | Type::INT2 | Type::INT4 | Type::INT8 => int::decode(py, ty, raw),
         Type::OID => numeric::decode_oid(py, raw),
@@ -106,7 +123,7 @@ pub fn decode_with<'py>(
         | Type::CIRCLE => geometric::decode(py, ty, raw),
         _ if matches!(ty.kind(), Kind::Enum(_)) || is_citext(ty) => text::decode(py, ty, raw),
         _ if is_extension(ty) => extension::decode(py, ty, raw),
-        _ if matches!(ty.kind(), Kind::Array(_)) => array::decode(py, ty, raw, as_span),
+        _ if matches!(ty.kind(), Kind::Array(_)) => array::decode(py, ty, raw, choice),
         _ if is_supported_range(ty) => range::decode(py, ty, raw),
         // void arrives as an empty, non-NULL value
         Type::VOID => Ok(py.None().into_bound(py)),

@@ -31,6 +31,7 @@ type Rule = Literal[
     "coverage-unchecked",
     "invalid-ignore-comment",
     "unused-ignore-comment",
+    "source-shadow",
 ]
 type QueryKind = Literal["query", "query_unchecked"]
 # "value": the class used as a value; "attribute": an attribute access other than a direct call (including any dunder
@@ -64,6 +65,14 @@ class Span:
     col: int
     end_line: int
     end_col: int
+
+
+# what `--fix` writes at `span`, a row type annotation: `type_name` of None keeps the written type
+@dataclass(slots=True, kw_only=True, frozen=True)
+class Rewrite:
+    span: Span
+    type_name: str | None
+    nullable: bool
 
 
 @dataclass(slots=True, kw_only=True, frozen=True)

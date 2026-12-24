@@ -16,6 +16,7 @@ use rowx_postgres::conn::{
 use rowx_postgres::dsn::ConnectOptions;
 use rowx_postgres::error::Error;
 use rowx_postgres::pool::{Pool as PgPool, Pooled};
+use rowx_py_core::row::ColumnFlag;
 use tokio::runtime::Handle;
 use tokio::sync::Mutex;
 
@@ -139,7 +140,7 @@ impl Connection {
         py: Python<'py>,
         sql: String,
         params: &Bound<'py, PyList>,
-        mask: Option<Vec<u8>>,
+        mask: Option<Vec<ColumnFlag>>,
         scalar: bool,
         limit_one: bool,
         arity: Option<usize>,
@@ -164,7 +165,7 @@ impl Connection {
         py: Python<'_>,
         sql: String,
         params: &Bound<'_, PyList>,
-        mask: Option<Vec<u8>>,
+        mask: Option<Vec<ColumnFlag>>,
         scalar: bool,
         arity: Option<usize>,
         batch_size: usize,
@@ -189,6 +190,11 @@ impl Connection {
         params: &Bound<'py, PyList>,
     ) -> PyResult<Bound<'py, PyAny>> {
         exec::execute(py, &self.cancel, &self.access, params, sql)
+    }
+
+    #[pyo3(name = "_execute_script")]
+    fn execute_script<'py>(&self, py: Python<'py>, sql: String) -> PyResult<Bound<'py, PyAny>> {
+        exec::execute_script(py, &self.cancel, &self.access, sql)
     }
 
     fn ping<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
