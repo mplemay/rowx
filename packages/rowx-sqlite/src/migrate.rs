@@ -1,4 +1,3 @@
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -7,9 +6,9 @@ use pyo3::prelude::*;
 use pyo3::types::{PyList, PyTuple};
 use pyo3_async_runtimes::tokio::future_into_py;
 use rowx_core::error::CoreError;
-use rowx_core::migrate::{Migration, PlanOptions, RevertTarget, SchemaName, TableName, resolve};
+use rowx_core::migrate::{Migration, PlanOptions, RevertTarget, SchemaName, TableName};
 use rowx_py_core::exec::{watch, watch_flag};
-use rowx_py_core::migrate::{Op, StopFirst, check_target, migration_rows, to_list};
+use rowx_py_core::migrate::{Op, StopFirst, check_target, load, migration_rows, to_list};
 use rowx_sqlite::cancel::{self, Hook};
 use rowx_sqlite::conn::Connection as SqliteConnection;
 use rowx_sqlite::migrate::{self as sqlite, MigrateConfig, MigrateError, MigrationDetail};
@@ -199,16 +198,15 @@ impl Migrator {
 #[pymethods]
 impl Migrator {
     #[new]
-    #[pyo3(signature = (path, table, create_schemas, ignore_missing, allow_out_of_order))]
+    #[pyo3(signature = (source, table, create_schemas, ignore_missing, allow_out_of_order))]
     fn new(
         py: Python<'_>,
-        path: &Bound<'_, PyAny>,
+        source: &Bound<'_, PyAny>,
         table: &str,
         create_schemas: Vec<String>,
         ignore_missing: bool,
         allow_out_of_order: bool,
     ) -> PyResult<Self> {
-        let path: PathBuf = path.extract()?;
         // a bad name, a schema SQLite lacks or a schema to create is a ValueError before any IO
         let table = TableName::parse(table).map_err(|e| name_to_py_err(&e))?;
         let create_schemas = create_schemas
@@ -218,10 +216,7 @@ impl Migrator {
             .map_err(|e| name_to_py_err(&e))?;
         let config =
             MigrateConfig::new(table, &create_schemas).map_err(|e| config_to_py_err(&e))?;
-        // reading and checksumming the files is IO, so it runs without the GIL
-        let migrations = py
-            .detach(|| resolve(&path))
-            .map_err(|e| rowx_py_core::errors::source_error(py, &e))?;
+        let migrations = load(py, source)?;
         Ok(Self {
             migrations: Arc::new(migrations),
             config,

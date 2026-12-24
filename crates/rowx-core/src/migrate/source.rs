@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -103,14 +104,39 @@ pub fn resolve(dir: &Path) -> Result<Vec<Migration>, SourceError> {
             source,
         })?;
         if metadata.is_file() {
-            files.push((name, path));
+            files.push((name, path, ()));
         }
     }
-    // Directory order is arbitrary; sorting makes the first error deterministic
-    files.sort();
+    assemble(files, |path, ()| {
+        fs::read(path).map_err(|source| SourceError::ReadFile {
+            path: path.to_path_buf(),
+            source,
+        })
+    })
+}
+
+// The same rules as `resolve` for files the caller has already read, such as package resources.
+// Each entry is (file name, path to report, contents); a name that does not end in `.sql` is ignored
+///
+/// # Errors
+///
+/// Returns a [`SourceError`] as `resolve` does.
+pub fn resolve_files(
+    mut files: Vec<(OsString, PathBuf, Vec<u8>)>,
+) -> Result<Vec<Migration>, SourceError> {
+    files.retain(|(name, ..)| name.to_string_lossy().ends_with(".sql"));
+    assemble(files, |_, bytes| Ok(bytes))
+}
+
+fn assemble<T>(
+    mut files: Vec<(OsString, PathBuf, T)>,
+    read: impl Fn(&Path, T) -> Result<Vec<u8>, SourceError>,
+) -> Result<Vec<Migration>, SourceError> {
+    // Listing order is arbitrary; sorting makes the first error deterministic
+    files.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
 
     let mut migrations = Vec::new();
-    for (name, path) in files {
+    for (name, path, contents) in files {
         let Some(name) = name.to_str() else {
             return Err(SourceError::InvalidName {
                 path,
@@ -122,10 +148,7 @@ pub fn resolve(dir: &Path) -> Result<Vec<Migration>, SourceError> {
                 path: path.clone(),
                 reason,
             })?;
-        let bytes = fs::read(&path).map_err(|source| SourceError::ReadFile {
-            path: path.clone(),
-            source,
-        })?;
+        let bytes = read(&path, contents)?;
         let checksum = checksum(&bytes);
         let sql =
             String::from_utf8(bytes).map_err(|_| SourceError::NotUtf8 { path: path.clone() })?;
@@ -212,13 +235,14 @@ fn validate(migrations: &[Migration]) -> Result<(), SourceError> {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsString;
     use std::fs;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     use tempfile::TempDir;
 
-    use super::{SourceError, parse_name, resolve};
-    use crate::migrate::{MigrationKind, checksum};
+    use super::{SourceError, parse_name, resolve, resolve_files};
+    use crate::migrate::{Migration, MigrationKind, checksum};
 
     fn dir_with(files: &[(&str, &[u8])]) -> TempDir {
         let dir = TempDir::new().unwrap_or_else(|e| unreachable!("tempdir: {e}"));
@@ -362,6 +386,65 @@ mod tests {
             .err()
             .unwrap_or_else(|| unreachable!("missing directory"));
         assert!(matches!(error, SourceError::ReadDir { .. }));
+    }
+
+    fn in_memory(files: &[(&str, &[u8])]) -> Vec<(OsString, PathBuf, Vec<u8>)> {
+        files
+            .iter()
+            .map(|(name, content)| {
+                let path = Path::new("pkg.zip/migrations").join(name);
+                (OsString::from(name), path, content.to_vec())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn files_in_memory_resolve_like_a_directory() {
+        let files: &[(&str, &[u8])] = &[
+            ("10_second.up.sql", b"create table b ();"),
+            ("README.md", b"\xff"),
+            ("2_first.sql", b"-- no-transaction\r\nselect 1;"),
+            ("10_second.down.sql", b"drop table b;"),
+        ];
+        let dir = dir_with(files);
+        let fields = |all: Vec<Migration>| {
+            all.into_iter()
+                .map(|m| {
+                    let name = m.path.file_name().map(ToOwned::to_owned);
+                    (
+                        m.version,
+                        m.kind,
+                        m.description,
+                        m.sql,
+                        m.checksum,
+                        m.no_transaction,
+                        name,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            fields(resolve_files(in_memory(files)).unwrap_or_else(|e| unreachable!("{e}"))),
+            fields(resolve(dir.path()).unwrap_or_else(|e| unreachable!("{e}")))
+        );
+    }
+
+    #[test]
+    fn files_in_memory_report_their_own_paths() {
+        for files in [
+            &[("oops.sql", b"".as_slice())][..],
+            &[("1_a.sql", b"\xff".as_slice())],
+            &[("1_a.up.sql", b"".as_slice())],
+            &[("1_a.sql", b"".as_slice()), ("001_b.sql", b"")],
+        ] {
+            let error = resolve_files(in_memory(files))
+                .err()
+                .unwrap_or_else(|| unreachable!("resolution should fail"));
+            assert!(
+                error.path().starts_with("pkg.zip/migrations"),
+                "{error} should name the source"
+            );
+        }
     }
 
     #[test]
