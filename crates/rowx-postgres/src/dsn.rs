@@ -4,6 +4,7 @@ use std::time::Duration;
 use tokio_postgres::Config;
 use tokio_postgres::config::{ChannelBinding, Host};
 
+use crate::client_cert::ClientAuth;
 use crate::error::Error;
 use crate::redact;
 use crate::tls::{Mode, TlsSettings};
@@ -57,6 +58,9 @@ pub struct ConnectOptions {
     pub database: Option<String>,
     pub sslmode: Option<String>,
     pub sslrootcert: Option<String>,
+    // client certificate and key, PEM files; both or neither
+    pub sslcert: Option<String>,
+    pub sslkey: Option<String>,
     // `disable`, `prefer` or `require`; unset leaves tokio-postgres's default (`prefer`)
     pub channel_binding: Option<String>,
     pub connect_timeout: Option<Duration>,
@@ -78,6 +82,8 @@ impl Default for ConnectOptions {
             database: None,
             sslmode: None,
             sslrootcert: None,
+            sslcert: None,
+            sslkey: None,
             channel_binding: None,
             connect_timeout: None,
             statement_cache_size: DEFAULT_STATEMENT_CACHE_SIZE,
@@ -99,6 +105,8 @@ impl fmt::Debug for ConnectOptions {
             .field("database", &self.database)
             .field("sslmode", &self.sslmode)
             .field("sslrootcert", &self.sslrootcert)
+            .field("sslcert", &self.sslcert)
+            .field("sslkey", &self.sslkey)
             .field("channel_binding", &self.channel_binding)
             .field("connect_timeout", &self.connect_timeout)
             .field("statement_cache_size", &self.statement_cache_size)
@@ -121,7 +129,7 @@ fn upsert(pairs: &mut Vec<(String, String)>, key: &str, value: String) {
 
 impl ConnectOptions {
     /// # Errors
-    /// `Interface` for malformed DSNs, an unusable `sslmode`, and the client-certificate keys.
+    /// `Interface` for malformed DSNs, an unusable `sslmode`, and `sslcrl`.
     pub fn from_dsn(dsn: &str) -> Result<Self, Error> {
         let dsn = dsn.trim();
         match Self::parse_text(dsn).and_then(|opts| opts.validate().map(|()| opts)) {
@@ -177,6 +185,8 @@ impl ConnectOptions {
             ("database", &self.database),
             ("sslmode", &self.sslmode),
             ("sslrootcert", &self.sslrootcert),
+            ("sslcert", &self.sslcert),
+            ("sslkey", &self.sslkey),
             ("channel_binding", &self.channel_binding),
             ("application_name", &self.application_name),
         ];
@@ -210,10 +220,10 @@ impl ConnectOptions {
             ));
         }
         for (key, value) in &self.extra {
-            if key == "channel_binding" {
-                return Err(invalid(
-                    "channel_binding is a typed option, not an extra key",
-                ));
+            if matches!(key.as_str(), "channel_binding" | "sslcert" | "sslkey") {
+                return Err(invalid(&format!(
+                    "{key} is a typed option, not an extra key"
+                )));
             }
             if key.is_empty() || !key.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') {
                 return Err(invalid(&format!("malformed key {}", shown(key))));
@@ -300,10 +310,10 @@ impl ConnectOptions {
                 parse_channel_binding(&value)?;
                 self.channel_binding = Some(value);
             }
-            // client certificates and CRLs are out of scope for v1
-            "sslcert" | "sslkey" | "sslcrl" => {
-                return Err(Error::Interface(format!("{key} is not supported in v1")));
-            }
+            "sslcert" => self.sslcert = Some(value),
+            "sslkey" => self.sslkey = Some(value),
+            // CRLs are out of scope for v1
+            "sslcrl" => return Err(Error::Interface(format!("{key} is not supported in v1"))),
             _ => upsert(&mut self.extra, key, value),
         }
         Ok(())
@@ -353,8 +363,30 @@ impl ConnectOptions {
             .map_err(|err| self.redact_error(err))
     }
 
+    // checked at build, so a DSN may give one half and an override the other. libpq's default files under
+    // `~/.postgresql` are never read, so an empty value means unset
+    fn client_auth(&self) -> Result<Option<ClientAuth>, Error> {
+        let given = |value: &Option<String>| value.clone().filter(|v| !v.is_empty());
+        match (given(&self.sslcert), given(&self.sslkey)) {
+            (Some(cert), Some(key)) => Ok(Some(ClientAuth {
+                cert: cert.into(),
+                key: key.into(),
+            })),
+            (None, None) => Ok(None),
+            (Some(_), None) => Err(invalid("sslcert needs sslkey")),
+            (None, Some(_)) => Err(invalid("sslkey needs sslcert")),
+        }
+    }
+
     fn build_unredacted(&self) -> Result<ParsedDsn, Error> {
         self.validate()?;
+        // refused here rather than at parse, so a DSN that carries it can still be read and edited
+        if self.extra.iter().any(|(key, _)| key == "sslpassword") {
+            return Err(invalid(
+                "sslpassword is not supported, because rowx cannot read encrypted client keys",
+            ));
+        }
+        let client_auth = self.client_auth()?;
         let mut pairs: Vec<(&str, String)> = Vec::new();
         let mut push = |key: &'static str, value: Option<String>| {
             if let Some(value) = value {
@@ -412,6 +444,7 @@ impl ConnectOptions {
                 .transpose()?
                 .unwrap_or_default(),
             root_cert: self.sslrootcert.clone().map(Into::into),
+            client_auth,
         };
         config.ssl_mode(tls.mode.transport());
         if let Some(binding) = self
@@ -688,12 +721,45 @@ mod tests {
     }
 
     #[test]
+    fn client_certificate_keys_map_to_tls_settings() -> Result<(), Error> {
+        let expected = Some(ClientAuth {
+            cert: "/c.crt".into(),
+            key: "/c.key".into(),
+        });
+        for dsn in [
+            "postgres://u@h/db?sslcert=%2Fc.crt&sslkey=%2Fc.key",
+            "host=h sslcert=/c.crt sslkey='/c.key'",
+        ] {
+            assert_eq!(parse(dsn)?.tls.client_auth, expected, "{dsn}");
+        }
+        assert_eq!(parse("host=h sslcert='' sslkey=''")?.tls.client_auth, None);
+        // one half parses, so that an override can supply the other
+        let mut opts = ConnectOptions::from_dsn("host=h sslcert=/c.crt")?;
+        assert!(opts.build().is_err());
+        opts.sslkey = Some("/c.key".to_owned());
+        assert_eq!(opts.build()?.tls.client_auth, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn client_certificate_keys_are_typed_options() {
+        for key in ["sslcert", "sslkey"] {
+            let opts = ConnectOptions {
+                extra: vec![(key.to_owned(), "/x".to_owned())],
+                ..ConnectOptions::default()
+            };
+            assert!(opts.validate().is_err(), "{key}");
+        }
+    }
+
+    #[test]
     fn unsupported_ssl_settings_error() {
         for dsn in [
             "postgres://u@h/db?sslmode=allow",
             "postgres://u@h/db?sslcert=/x",
             "host=h sslkey=/x",
             "host=h sslcrl=/x",
+            "host=h sslcert=/x sslkey=/y sslpassword=z",
         ] {
             assert!(matches!(parse(dsn), Err(Error::Interface(_))), "{dsn}");
         }

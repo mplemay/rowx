@@ -4,6 +4,8 @@
 #   server.crt / server.key    valid for localhost and 127.0.0.1, signed by the CA
 #   wrong-host.crt / .key      signed by the CA but valid only for wrong-host.example
 #   other-ca.crt               an unrelated CA, for the wrong-CA case
+#   client.crt / .key          a client certificate for the user `rowx`, signed by the CA
+#   other-client.crt / .key    the same, signed by the unrelated CA
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -24,8 +26,18 @@ issue() { # name, subjectAltName
   rm -f "$1.csr" "$1.ext"
 }
 
+issue_client() { # name, ca
+  openssl req -newkey rsa:2048 -nodes -subj "/CN=rowx" -keyout "$1.key" -out "$1.csr" 2>/dev/null
+  printf 'basicConstraints=CA:FALSE\nextendedKeyUsage=clientAuth\n' >"$1.ext"
+  openssl x509 -req -in "$1.csr" -CA "$2.crt" -CAkey "$2.key" -CAcreateserial -days 30 \
+    -extfile "$1.ext" -out "$1.crt" 2>/dev/null
+  rm -f "$1.csr" "$1.ext"
+}
+
 new_ca ca
 new_ca other-ca
+issue_client client ca
+issue_client other-client other-ca
 rm -f other-ca.key
 issue server "DNS:localhost,IP:127.0.0.1"
 issue wrong-host "DNS:wrong-host.example"

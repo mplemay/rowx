@@ -15,7 +15,7 @@ import pytest
 from psycopg import sql
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from rowx_core.errors import ConnectionBusyError, DatabaseError, InterfaceError
-from rowx_postgres import RESET_QUERY, Connection, ConnectOptions, connect
+from rowx_postgres import RESET_QUERY, Connection, ConnectOptions, Pool, connect
 from rowx_postgres._core import _cancel_requests_sent
 
 import rowx
@@ -619,8 +619,46 @@ def test_disable_is_plaintext(ssl_dsn: str) -> None:
 
 @pytest.mark.parametrize("key", ["sslcert", "sslkey", "sslcrl"])
 @pytest.mark.server(needs="tls")
-def test_client_certificate_settings_raise_interface_error(ssl_dsn: str, key: str) -> None:
+def test_half_a_client_certificate_and_crls_raise_interface_error(ssl_dsn: str, key: str) -> None:
     _connect_error(_kv(ssl_dsn, **{key: "/nonexistent"}))
+
+
+CLIENT_DN: Final[str] = "SELECT client_dn FROM pg_stat_ssl WHERE pid = pg_backend_pid()"
+
+
+def _client_cert_dsn(ssl_dsn: str, stem: str) -> str:
+    return _kv(
+        ssl_dsn,
+        host="localhost",
+        sslmode="verify-full",
+        sslrootcert=str(CERTS / "ca.crt"),
+        sslcert=str(CERTS / f"{stem}.crt"),
+        sslkey=str(CERTS / f"{stem}.key"),
+    )
+
+
+@pytest.mark.server(needs="tls")
+def test_the_server_sees_the_client_certificate(ssl_dsn: str) -> None:
+    async def run() -> object:
+        async with await connect(_client_cert_dsn(ssl_dsn, "client")) as conn:
+            return await _scalar(conn, CLIENT_DN)
+
+    assert "CN=rowx" in str(asyncio.run(run()))
+
+
+@pytest.mark.server(needs="tls")
+def test_a_client_certificate_from_another_ca_is_refused(ssl_dsn: str) -> None:
+    with pytest.raises((InterfaceError, DatabaseError)):
+        asyncio.run(_connect_and_check(_client_cert_dsn(ssl_dsn, "other-client")))
+
+
+@pytest.mark.server(needs="tls")
+def test_a_pool_presents_the_client_certificate(ssl_dsn: str) -> None:
+    async def run() -> object:
+        async with Pool(_client_cert_dsn(ssl_dsn, "client")) as pool, pool.acquire() as conn:
+            return await _scalar(conn, CLIENT_DN)
+
+    assert "CN=rowx" in str(asyncio.run(run()))
 
 
 @pytest.mark.server(needs="tls")

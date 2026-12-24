@@ -18,6 +18,8 @@ class ConnectOptions:
     database: str | None = None
     sslmode: str | None = None
     sslrootcert: str | None = None
+    sslcert: str | None = None
+    sslkey: str | None = None
     channel_binding: Literal["disable", "prefer", "require"] | None = None
     connect_timeout: float | None = None
     statement_cache_size: int = DEFAULT_STATEMENT_CACHE_SIZE

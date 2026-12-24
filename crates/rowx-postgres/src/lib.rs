@@ -1,5 +1,6 @@
 pub mod admin;
 pub mod cancel;
+pub mod client_cert;
 pub mod conn;
 pub mod describe;
 pub mod dsn;
