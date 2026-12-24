@@ -9,6 +9,7 @@ use rowx_core::error::CoreError;
 use rowx_postgres::cancel::Hook;
 use rowx_postgres::error::Error;
 use rowx_postgres::pool::{PgManager, Pool as PgPool, PoolOptions};
+use rowx_py_core::row::ColumnFlag;
 use rowx_py_core::{errors as shared, runtime};
 
 use crate::conn::{Connection, options_from_py};
@@ -221,7 +222,7 @@ impl Pool {
         py: Python<'py>,
         sql: String,
         params: &Bound<'py, PyList>,
-        mask: Option<Vec<u8>>,
+        mask: Option<Vec<ColumnFlag>>,
         scalar: bool,
         limit_one: bool,
         arity: Option<usize>,
@@ -331,7 +332,7 @@ impl Pool {
         py: Python<'_>,
         sql: String,
         params: &Bound<'_, PyList>,
-        mask: Option<Vec<u8>>,
+        mask: Option<Vec<ColumnFlag>>,
         scalar: bool,
         arity: Option<usize>,
         batch_size: usize,

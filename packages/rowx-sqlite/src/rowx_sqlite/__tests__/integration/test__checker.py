@@ -276,6 +276,27 @@ async def test_a_newtype_is_checked_as_its_base(tmp_path: Path) -> None:
     ]
 
 
+@pytest.mark.asyncio
+async def test_a_str_enum_is_refused(tmp_path: Path) -> None:
+    database = tmp_path / "enum.db"
+    with closing(sqlite3.connect(database)) as connection:
+        connection.execute("CREATE TABLE users (mood TEXT NOT NULL, any_mood NOT NULL)")
+    path = tmp_path / "site.py"
+    path.write_text(
+        "from enum import StrEnum\n"
+        "from rowx import query\n"
+        "class Mood(StrEnum):\n    SAD = 'sad'\n"
+        'query[Mood](t"SELECT mood FROM users")\n'
+        'query[Mood](t"SELECT any_mood FROM users")\n'
+    )
+    result = await run_check(Config(root=tmp_path), [path], f"sqlite:///{database}", 1)
+    assert [(report.diagnostic.rule, report.diagnostic.span.line) for report in result.reports] == [
+        ("type-mismatch", 5),
+        ("type-mismatch", 6),
+    ]
+    assert all("the database has no enum type" in report.diagnostic.message for report in result.reports)
+
+
 def test_the_checker_leaves_an_unchecked_script_alone(project: CheckProject) -> None:
     project.write("""\
 from rowx import query_unchecked

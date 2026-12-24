@@ -2271,3 +2271,60 @@ def test_an_unreadable_or_unsupported_newtype_is_named(
     assert diagnostic is not None
     assert diagnostic.rule == rule
     assert message in diagnostic.message
+
+
+def enum_values(resolution: Resolution) -> list[tuple[str, ...] | None]:
+    return [None if elem.enum is None else elem.enum.values for elem in row_type(resolution).elements]
+
+
+@pytest.mark.parametrize(
+    "files",
+    [
+        {"main.py": "from enum import StrEnum, auto\nclass Mood(StrEnum):\n    SAD = 'sad'\n    OK = auto()\n"},
+        {
+            "moods.py": "import enum as e\nclass Mood(e.StrEnum):\n    SAD = 'sad'\n    OK = e.auto()\n",
+            "main.py": "from moods import Mood\n",
+        },
+        {
+            "base.py": "from enum import StrEnum as Text\nclass Base(Text):\n    pass\n",
+            "main.py": "from enum import auto\nfrom base import Base\nclass Mood(Base):\n    SAD = 'sad'\n    OK = auto()\n",
+        },
+    ],
+)
+def test_the_members_of_a_str_enum_are_read(tmp_path: Path, files: dict[str, str]) -> None:
+    write(tmp_path, {**files, "main.py": files["main.py"] + QUERY.format(t="Mood | None")})
+    resolution = resolve(tmp_path, "main.py")
+    assert leaves(resolution) == [("StrEnum", True)]
+    assert enum_values(resolution) == [("sad", "ok")]
+
+
+@pytest.mark.parametrize(
+    ("body", "rule", "message"),
+    [
+        ("    A = NAME", "unresolved-row-type", "isn't a string literal or `auto()`"),
+        ("    A = 'a', 'b'", "unresolved-row-type", "isn't a string literal or `auto()`"),
+        ("    for x in ():\n        pass", "unresolved-row-type", "can't be read statically"),
+        ("    @deco\n    def f(self): ...", "unresolved-row-type", "may make it a member"),
+        ("    _ignore_ = ['x']\n    A = 'a'", "invalid-row-type", "sets `_ignore_`"),
+        (
+            "    def _missing_(cls, value): ...\n    A = 'a'",
+            "invalid-row-type",
+            "overrides `_missing_`",
+        ),
+    ],
+)
+def test_an_unreadable_str_enum_is_named(tmp_path: Path, body: str, rule: str, message: str) -> None:
+    source = f"from enum import StrEnum\nclass Mood(StrEnum):\n{body}\n"
+    write(tmp_path, {"main.py": source + QUERY.format(t="Mood")})
+    diagnostic = resolve(tmp_path, "main.py").diagnostic
+    assert diagnostic is not None
+    assert diagnostic.rule == rule
+    assert message in diagnostic.message
+
+
+def test_an_unknown_decorator_on_a_str_enum_is_refused(tmp_path: Path) -> None:
+    source = "from enum import StrEnum\n@deco\nclass Mood(StrEnum):\n    A = 'a'\n"
+    write(tmp_path, {"main.py": source + QUERY.format(t="Mood")})
+    diagnostic = resolve(tmp_path, "main.py").diagnostic
+    assert diagnostic is not None
+    assert "the decorator `deco` on `Mood` is unknown" in diagnostic.message

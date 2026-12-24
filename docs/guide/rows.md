@@ -68,6 +68,40 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
+## StrEnum
+
+A `StrEnum` reads a column of a PostgreSQL enum type: each label becomes the member whose value is that label, also in
+`list[Mood]` for an enum array. `rowx check` reads the members from the class and compares them with the labels in the
+database, so a label with no member is a `type-mismatch`, while a member with no label is fine. A label with no member
+at runtime raises `DecodeError`.
+
+It reads nothing else: annotate a `text` column `str`, and SQLite, which has no enum type, rejects it. `str` still reads
+an enum column. Plain `Enum`, `IntEnum` and `(str, Enum)` classes are not supported, and neither is a `StrEnum` that
+overrides `_missing_`, `_generate_next_value_`, `__new__` or `__init__`. For the checker to read the members, give each
+a string literal or `auto()` in the class body.
+
+```python test
+import asyncio
+from enum import StrEnum, auto
+
+from rowx.postgres import connect
+from rowx import query
+
+
+class Mood(StrEnum):
+    HAPPY = "happy"
+    SAD = auto()
+
+
+async def main() -> None:
+    async with await connect(DSN) as conn:
+        await query(t"CREATE TYPE mood_label AS ENUM ('happy', 'sad')").execute(conn)
+        assert await query[Mood](t"SELECT 'sad'::mood_label").one(conn) is Mood.SAD
+
+
+asyncio.run(main())
+```
+
 ## Named row types
 
 `T` can also be a class. Each result column is mapped to a field, and each row is built through the class's

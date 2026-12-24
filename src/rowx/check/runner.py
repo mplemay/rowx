@@ -510,6 +510,7 @@ def _column_desc(column: ColumnInfo) -> ColumnDesc:
         reason_detail=column.reason_detail,
         element_key=column.element_key,
         raw_name=column.raw_name,
+        enum_labels=None if column.enum_labels is None else tuple(column.enum_labels),
     )
 
 
