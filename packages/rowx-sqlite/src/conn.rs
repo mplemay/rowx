@@ -307,6 +307,11 @@ impl Connection {
         exec::execute(py, &self.core, params, sql)
     }
 
+    #[pyo3(name = "_execute_script")]
+    fn execute_script<'py>(&self, py: Python<'py>, sql: String) -> PyResult<Bound<'py, PyAny>> {
+        exec::execute_script(py, &self.core, sql)
+    }
+
     fn ping<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         exec::ping(py, &self.core)
     }

@@ -311,6 +311,40 @@ fn execute_work(sql: String, params: Vec<Param>) -> impl FnOnce(Arc<Core>, Hook)
     }
 }
 
+/// # Errors
+/// `ConnectionBusyError`/`InterfaceError` when the connection cannot be claimed.
+pub(crate) fn execute_script<'py>(
+    py: Python<'py>,
+    core: &Arc<Core>,
+    sql: String,
+) -> PyResult<Bound<'py, PyAny>> {
+    run(py, core, script_work(sql))
+}
+
+/// The work of one `execute_script`, for a caller that drives it itself.
+pub(crate) async fn run_execute_script(
+    core: Arc<Core>,
+    hook: Hook,
+    sql: String,
+) -> PyResult<Vec<u64>> {
+    drive(core, hook, script_work(sql)).await
+}
+
+type Scripting = Pin<Box<dyn Future<Output = Result<Vec<u64>, Failure>> + Send>>;
+
+fn script_work(sql: String) -> impl FnOnce(Arc<Core>, Hook) -> Scripting {
+    move |core, _| {
+        Box::pin(async move {
+            if core.aborted() {
+                return Err(Failure::Aborted);
+            }
+            let conn = core.conn.lock().await;
+            // SQLite's error offset counts from the failing statement, not the script, so no position
+            conn.execute_script(&sql).await.map_err(Failure::from)
+        })
+    }
+}
+
 /// Ends an open transaction and puts `query_only` back.
 ///
 /// # Errors

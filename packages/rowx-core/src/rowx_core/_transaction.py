@@ -132,6 +132,10 @@ class BaseTransaction[I: NativeConnection[Any], S]:
         self._check_active()
         return await self._conn._execute(sql, params)  # ruff: ignore[private-member-access]
 
+    async def _execute_script(self, sql: str) -> list[int]:
+        self._check_active()
+        return await self._conn._execute_script(sql)  # ruff: ignore[private-member-access]
+
     @property
     def closed(self) -> bool:
         return not self._active or self._ended or self._conn.closed

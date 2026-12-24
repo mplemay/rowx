@@ -1,4 +1,6 @@
+use std::ffi::OsString;
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -7,7 +9,9 @@ use std::task::{Context, Poll};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyList, PyTuple};
-use rowx_core::migrate::{Migration, MigrationDetail, MigrationStatus, RevertTarget};
+use rowx_core::migrate::{
+    Migration, MigrationDetail, MigrationStatus, RevertTarget, resolve, resolve_files,
+};
 
 #[derive(Debug, Clone, Copy)]
 pub enum Op {
@@ -104,6 +108,22 @@ pub fn to_list(py: Python<'_>, op: Op, details: Vec<MigrationDetail>) -> PyResul
         })
         .collect::<PyResult<Vec<_>>>()?;
     Ok(PyList::new(py, rows)?.into_any().unbind())
+}
+
+// `source` is a directory path, or a callable that returns (file name, path, contents) for package
+// resources, which Python reads because they may not be files
+/// # Errors
+/// `MigrationSourceError` for a bad source, or whatever the callable raises.
+pub fn load(py: Python<'_>, source: &Bound<'_, PyAny>) -> PyResult<Vec<Migration>> {
+    // reading and checksumming the files is IO, so it runs without the GIL
+    let resolved = if source.is_callable() {
+        let files: Vec<(OsString, PathBuf, Vec<u8>)> = source.call0()?.extract()?;
+        py.detach(|| resolve_files(files))
+    } else {
+        let dir: PathBuf = source.extract()?;
+        py.detach(|| resolve(&dir))
+    };
+    resolved.map_err(|e| crate::errors::source_error(py, &e))
 }
 
 /// An unknown target is a bad argument, so it fails before any IO.

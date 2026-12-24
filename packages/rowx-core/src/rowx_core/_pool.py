@@ -232,6 +232,7 @@ class NativePool[N: PooledNative, S](Protocol):
         shape: S | None,
     ) -> StreamHandle: ...
     async def _execute(self, sql: str, params: list[object]) -> int: ...
+    async def _execute_script(self, sql: str) -> list[int]: ...
     @property
     def size(self) -> int: ...
     @property
@@ -428,6 +429,12 @@ class BasePool[C: BaseConnection[Any, Any], N: PooledNative, S, P: NativePool[An
             async with self.acquire() as conn:
                 return await conn._execute(sql, params)  # ruff: ignore[private-member-access]
         return await self._impl._execute(sql, params)  # ruff: ignore[private-member-access]
+
+    async def _execute_script(self, sql: str) -> list[int]:
+        if self._via_python:
+            async with self.acquire() as conn:
+                return await conn._execute_script(sql)  # ruff: ignore[private-member-access]
+        return await self._impl._execute_script(sql)  # ruff: ignore[private-member-access]
 
     async def __aenter__(self) -> Self:
         await self.open()

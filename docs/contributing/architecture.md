@@ -121,7 +121,7 @@ workspace member outside the default members. This section says how it is built 
 | `rowx-embedded` | `packages/rowx-embedded/` | The distribution. A per-platform wheel built by maturin, with **static metadata** (no `dynamic` fields) so that the `uv-lock` hook never runs maturin or builds Wasmer. No sdist. |
 | `rowx_embedded` | `src/rowx_embedded/` | The Python package. `__init__.py` exports `Database`, `Instance`, `ENGINE_VERSION`, `RUNTIME_VERSION`, `WASM_SHA256`, `SNAPSHOT_FORMAT`, `EXTENSIONS` and the errors `EngineError`, `DirectoryInUseError` and `SnapshotError`; `_engine.pyi` types the cdylib and `_api.py` holds the exit guard. |
 | `rowx_embedded._engine` | `src/*.rs` | The pyo3 cdylib (abi3-py314): the Python surface only. |
-| `rowx-embedded-host` | `crates/rowx-embedded-host/` | The host, with no pyo3: the engine thread, the front proxy, the slot state machine, snapshots and ownership. Its logic is unit-tested as pure functions. |
+| `rowx-embedded-host` | `crates/rowx-embedded-host/` | The host, with no pyo3: the engine thread, the front proxy, the slot state machine, snapshots, ownership and the lock on the engine's artifact cache. Its logic is unit-tested as pure functions. |
 | the glue | `src/rowx_embedded/` | Pure Python on top of `rowx_postgres`: `_database.py` (the public `Database`, a `Pool` subclass that starts its instance lazily), `_instance.py` (the URL grammar, instance ownership and the socket DSN helpers), `_scratch.py` (the embedded service and the scratch databases for the checker), `_testing.py` (the pytest plugin's snapshot provisioner) and `_backend.py` (the backend for the `embedded` scheme). |
 | `rowx.embedded` | `src/rowx/embedded.py` | The facade that re-exports `Database` and explains the missing extra. |
 
