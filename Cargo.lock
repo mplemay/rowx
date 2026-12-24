@@ -2911,6 +2911,7 @@ dependencies = [
 name = "rowx-embedded-host"
 version = "0.5.1"
 dependencies = [
+ "directories",
  "liboliphaunt-wasix-portable",
  "oliphaunt-wasix",
  "rustix",

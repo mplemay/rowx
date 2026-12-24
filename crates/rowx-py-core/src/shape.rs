@@ -5,7 +5,7 @@ use rowx_core::row_shape::{
     FieldSpec, Matching, Names, Shape, ShapeError, ShapeErrors, column_name, map_columns,
 };
 
-use crate::row::nullable_mask;
+use crate::row::{ColumnFlag, nullable_mask};
 
 /// How a named row is built from the cells of one result row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,7 +38,7 @@ const fn matching_name(matching: Matching) -> &'static str {
 
 /// One field of a named row type: its key, the column names it accepts (`None` when they cannot be
 /// determined), whether a column must fill it, and its per-column flags.
-pub type FieldInput = (String, Option<Vec<String>>, bool, u8);
+pub type FieldInput = (String, Option<Vec<String>>, bool, ColumnFlag);
 
 /// Everything a binding needs to map columns onto a named row type and build its rows. Python
 /// builds it once per plan, so nothing here is computed per row.
@@ -55,7 +55,7 @@ pub struct RowShapeData {
     pub(crate) keys: Vec<Py<PyString>>,
     key_names: Vec<String>,
     specs: Vec<FieldSpec>,
-    pub(crate) flags: Vec<u8>,
+    pub(crate) flags: Vec<ColumnFlag>,
     // bit 0 of `flags`; the one source of the nullability mask
     nullable: Vec<bool>,
 }
@@ -108,6 +108,15 @@ impl RowShapeData {
         }
         shape.nullable = nullable_mask(&shape.flags);
         Ok(shape)
+    }
+
+    /// The name of the first `StrEnum` a field is read as, if any.
+    #[must_use]
+    pub fn str_enum(&self) -> Option<&str> {
+        self.flags
+            .iter()
+            .find_map(|flag| flag.members.as_ref())
+            .map(|members| members.name.as_str())
     }
 
     #[must_use]

@@ -9,9 +9,10 @@ if TYPE_CHECKING:
 
     from rowx.check.model import Rule
     from rowx.check.params import ParamType
-    from rowx.check.resolve import Elem, NamedField, RowType
+    from rowx.check.resolve import Elem, NamedField, RowType, StrEnumLeaf
 
 USE_EXECUTE: Final[str] = "use .execute()"
+ENUM_KEY: Final[str] = "enum"
 UNNAMED: Final[str] = "?column?"
 LOWERCASE_IDENTIFIER: Final[Pattern[str]] = re_compile(r"[a-z_][a-z0-9_]*")
 type _Reason = NullReason | Literal[""]
@@ -30,6 +31,8 @@ class ColumnDesc:
     element_key: str | None = None
     # the name as the server sent it, with the `!`/`?` suffix; it is what `map_columns` strips, once
     raw_name: str | None = None
+    # the labels of an enum column, or of the elements of an enum array
+    enum_labels: tuple[str, ...] | None = None
 
 
 @dataclass(slots=True, kw_only=True, frozen=True)
@@ -95,6 +98,8 @@ def expected_type(column: ColumnDesc, rules: CheckerBackend) -> str:
 
 
 def _shown(elem: Elem) -> str:
+    if elem.enum is not None:
+        return elem.enum.name
     match elem.leaf:
         case "none":
             return "None"
@@ -117,6 +122,8 @@ def _array_matches(column: ColumnDesc, elem: Elem, rules: CheckerBackend) -> boo
         item = item.item
     if item is None:
         return False
+    if item.enum is not None:
+        return column.element_key == ENUM_KEY
     return (
         item.leaf == "any"
         or column.element_key in rules.json_keys
@@ -145,9 +152,10 @@ def _leaf_matches(column: ColumnDesc, elem: Elem, rules: CheckerBackend) -> bool
         return False
     if is_array_key(key, rules):
         return _array_matches(column, elem, rules)
-    if key in rules.json_keys:
+    # a JSON value has no labels to read as members, also inside a `list[Mood]`
+    if _str_enum(elem) is None and key in rules.json_keys:
         return True
-    return elem.leaf in _py_results(rules, key)
+    return elem.leaf in _py_results(rules, key) or (elem.enum is not None and key == ENUM_KEY)
 
 
 def _unsupported(column: ColumnDesc, index: int, element: int | None, rules: CheckerBackend) -> Finding:
@@ -213,6 +221,45 @@ def _compare_untyped(
     ]
 
 
+# the `StrEnum` in an element, also inside lists
+def _str_enum(elem: Elem) -> StrEnumLeaf | None:
+    item: Elem | None = elem
+    while item is not None and item.leaf == "list":
+        item = item.item
+    return None if item is None else item.enum
+
+
+# a row holding a label with no member could not be built
+def _label_findings(column: ColumnDesc, index: int, elem: Elem, element: int | None) -> list[Finding]:
+    if (enum := _str_enum(elem)) is None or column.enum_labels is None:
+        return []
+    if not (missing := [label for label in column.enum_labels if label not in enum.values]):
+        return []
+    listed = ", ".join(f"`{label!r}`" for label in missing)
+    name = column.type_name.removeprefix("_")
+    message = f'{_label(column, index)}: the enum "{name}" has labels that `{enum.name}` has no member for: {listed}'
+    help_ = f"add a member of `{enum.name}` for each of them"
+    return [Finding(rule="type-mismatch", message=message, column=index, element=element, help=help_)]
+
+
+def _type_help(column: ColumnDesc, elem: Elem, rules: CheckerBackend) -> str | None:
+    if (enum := _str_enum(elem)) is None:
+        return _range_help(column, rules)
+    text = "list[str]" if elem.leaf == "list" else "str"
+    return f"`{enum.name}` only reads a PostgreSQL enum column; annotate `{text}`"
+
+
+# why the column can't be read whatever the annotation's type is
+def _refused(column: ColumnDesc, index: int, elem: Elem, element: int | None, rules: CheckerBackend) -> Finding | None:
+    # a database with no enum type has no column a `StrEnum` could read, whatever the column's declared type
+    if (enum := _str_enum(elem)) is not None and ENUM_KEY not in rules.types:
+        message = f"{_label(column, index)}: `{enum.name}` is a `StrEnum`, and the database has no enum type"
+        return Finding(rule="type-mismatch", message=message, column=index, element=element, help="annotate `str`")
+    if not _untyped(column, rules) and not _supported(column, rules):
+        return _unsupported(column, index, element, rules)
+    return None
+
+
 # `subject` is the field of a named row, such as `field "age" of `User``; a tuple element has none
 def _compare_element(  # ruff: ignore[too-many-arguments, too-many-positional-arguments]
     column: ColumnDesc,
@@ -222,10 +269,10 @@ def _compare_element(  # ruff: ignore[too-many-arguments, too-many-positional-ar
     rules: CheckerBackend,
     subject: str | None = None,
 ) -> list[Finding]:
+    if (refused := _refused(column, index, elem, element, rules)) is not None:
+        return [refused]
     if _untyped(column, rules):
         return _compare_untyped(column, index, elem, element, subject)
-    if not _supported(column, rules):
-        return [_unsupported(column, index, element, rules)]
     if column.type_key == "void":
         return _void_finding(column, index, elem, element)
     # `Any` and `object` are the only annotations neutral to both type and nullability
@@ -243,10 +290,13 @@ def _compare_element(  # ruff: ignore[too-many-arguments, too-many-positional-ar
                 message=message,
                 column=index,
                 element=element,
-                help=_range_help(column, rules),
+                help=_type_help(column, elem, rules),
             ),
         ]
-    return _nullability_finding(column, index, elem, element, subject)
+    return [
+        *_label_findings(column, index, elem, element),
+        *_nullability_finding(column, index, elem, element, subject),
+    ]
 
 
 def _alias_for(name: str) -> str:

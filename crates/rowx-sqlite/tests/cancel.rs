@@ -346,3 +346,30 @@ async fn a_cancel_that_lands_on_a_dead_worker_settles_broken() -> TestResult {
     assert_eq!(cancel.state.phase(), Phase::Broken);
     Ok(())
 }
+
+#[tokio::test]
+async fn a_cancelled_script_keeps_nothing() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let conn = Arc::new(connect(&file(&dir)).await?);
+    run(&conn, "CREATE TABLE t (n INTEGER, pad BLOB)").await?;
+    let cancel = cancel_of(&conn);
+    let hook = Hook::new(cancel.state.claim()?);
+    let worker = Arc::clone(&conn);
+    let script = format!("INSERT INTO t VALUES (0, NULL); {LONG_WRITE}");
+    let pending = spawn(&cancel, &hook, async move {
+        worker.execute_script(&script).await
+    })?;
+    // the second statement is stepping once its dirty pages reach the WAL file
+    let wal = path(&dir, "test.db-wal");
+    wait_until(|| std::fs::metadata(&wal).is_ok_and(|meta| meta.len() > 1_000_000)).await?;
+    hook.fire();
+    let err = within(pending.wait())
+        .await??
+        .err()
+        .ok_or("the script should be interrupted")?;
+    assert_eq!(failure(&err), Some(("SQLITE_INTERRUPT", "57014")));
+    within(cancel.state.wait_settled()).await??;
+    assert!(conn.is_autocommit().await?);
+    assert_eq!(ints(&conn, "SELECT count(*) FROM t").await?, [0]);
+    Ok(())
+}

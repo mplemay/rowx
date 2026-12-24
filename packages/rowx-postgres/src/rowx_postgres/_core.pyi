@@ -1,6 +1,8 @@
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, Literal
+
+from rowx_core._rowplan import ColumnFlag
 
 from rowx_postgres._options import ConnectOptions
 from rowx_postgres._vocab import AcceptedParam, CodecName, NullReasonName, PyResultName, TypeKey
@@ -64,6 +66,8 @@ class ColumnInfo:
     @property
     def element_key(self) -> TypeKey | None: ...
     @property
+    def enum_labels(self) -> list[str] | None: ...
+    @property
     def table_oid(self) -> int | None: ...
     @property
     def attnum(self) -> int | None: ...
@@ -98,7 +102,7 @@ class RowShape:
         form: RowFormName,
         matching: MatchingName,
         type_name: str,
-        fields: Sequence[tuple[str, Sequence[str] | None, bool, int]],
+        fields: Sequence[tuple[str, Sequence[str] | None, bool, ColumnFlag]],
         /,
         *,
         validate: bool = True,
@@ -145,7 +149,7 @@ class Connection:
         self,
         sql: str,
         params: list[object],
-        mask: Sequence[int] | None,
+        mask: Sequence[ColumnFlag] | None,
         scalar: bool,
         limit_one: bool,
         arity: int | None,
@@ -155,13 +159,14 @@ class Connection:
         self,
         sql: str,
         params: list[object],
-        mask: Sequence[int] | None,
+        mask: Sequence[ColumnFlag] | None,
         scalar: bool,
         arity: int | None,
         batch_size: int,
         shape: RowShape | None,
     ) -> RowStream: ...
     async def _execute(self, sql: str, params: list[object]) -> int: ...
+    async def _execute_script(self, sql: str) -> list[int]: ...
     async def ping(self) -> None: ...
     async def reset(self, query: str | None) -> None: ...
     async def close(self) -> None: ...
@@ -209,7 +214,7 @@ class Pool:
         self,
         sql: str,
         params: list[object],
-        mask: Sequence[int] | None,
+        mask: Sequence[ColumnFlag] | None,
         scalar: bool,
         limit_one: bool,
         arity: int | None,
@@ -219,13 +224,14 @@ class Pool:
         self,
         sql: str,
         params: list[object],
-        mask: Sequence[int] | None,
+        mask: Sequence[ColumnFlag] | None,
         scalar: bool,
         arity: int | None,
         batch_size: int,
         shape: RowShape | None,
     ) -> RowStream: ...
     async def _execute(self, sql: str, params: list[object]) -> int: ...
+    async def _execute_script(self, sql: str) -> list[int]: ...
     @property
     def size(self) -> int: ...
     @property
@@ -242,7 +248,7 @@ class Pool:
 class Migrator:
     def __init__(
         self,
-        path: Path,
+        source: Path | Callable[[], list[tuple[str, str, bytes]]],
         table: str,
         create_schemas: list[str],
         locking: bool,
