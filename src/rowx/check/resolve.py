@@ -1198,9 +1198,8 @@ class _Resolver:
                 msg = f"the relative import of `{binding.name}` doesn't resolve to a project module"
                 raise _unresolved(msg)
             return _External(f"{binding.module}.{binding.name}")
-        # `from . import x` in a package's own `__init__.py` binds the submodule, which is not a cycle. Only modules of
-        # resolution roots take this path, so that project diagnostics are unchanged
-        itself = module.root is not None and target is module and module.bindings.get(binding.name) == [binding]
+        # `from . import x` in a package's own `__init__.py` binds the submodule, which is not a cycle
+        itself = target is module and module.bindings.get(binding.name) == [binding]
         if not itself and (binding.name in target.bindings or binding.name in self._exports(target, frozenset())):
             return self._lookup(target, binding.name, chain, allow_builtin=False)
         try:
