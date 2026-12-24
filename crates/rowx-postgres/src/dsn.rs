@@ -131,8 +131,20 @@ impl ConnectOptions {
     /// # Errors
     /// `Interface` for malformed DSNs, an unusable `sslmode`, and `sslcrl`.
     pub fn from_dsn(dsn: &str) -> Result<Self, Error> {
+        Self::parse_checked(dsn, false)
+    }
+
+    // for `with_libpq_env`, which must tell what the DSN spells from a default the parser filled in: a
+    // URL with no port stays without one, and `connect_timeout=0` and an empty `options` stay set
+    /// # Errors
+    /// As `from_dsn`.
+    pub fn from_dsn_as_written(dsn: &str) -> Result<Self, Error> {
+        Self::parse_checked(dsn, true)
+    }
+
+    fn parse_checked(dsn: &str, as_written: bool) -> Result<Self, Error> {
         let dsn = dsn.trim();
-        match Self::parse_text(dsn).and_then(|opts| opts.validate().map(|()| opts)) {
+        match Self::parse_text(dsn, as_written).and_then(|opts| opts.validate().map(|()| opts)) {
             Ok(opts) => Ok(opts),
             // no message may echo a secret, however the DSN spelled it
             Err(Error::Interface(message)) => {
@@ -142,17 +154,33 @@ impl ConnectOptions {
         }
     }
 
-    fn parse_text(dsn: &str) -> Result<Self, Error> {
+    fn parse_text(dsn: &str, as_written: bool) -> Result<Self, Error> {
         let mut opts = Self::default();
         let pairs = if dsn.starts_with("postgres://") || dsn.starts_with("postgresql://") {
             let (base, pairs) = split_url(dsn)?;
             opts.apply_base(base)?;
+            if as_written && !spells_a_port(base) {
+                opts.port = None;
+                opts.extra.retain(|(key, _)| key != "port");
+            }
             pairs
         } else {
             split_key_value(dsn)?
         };
+        let timed = pairs.iter().any(|(key, _)| key == "connect_timeout");
+        let optioned = pairs.iter().any(|(key, _)| key == "options");
         for (key, value) in pairs {
             opts.apply(&key, value)?;
+        }
+        if as_written && timed {
+            opts.connect_timeout.get_or_insert(Duration::ZERO);
+        }
+        if as_written
+            && optioned
+            && opts.server_settings.is_empty()
+            && !opts.extra.iter().any(|(key, _)| key == "options")
+        {
+            upsert(&mut opts.extra, "options", String::new());
         }
         Ok(opts)
     }
@@ -266,7 +294,7 @@ impl ConnectOptions {
         Ok(())
     }
 
-    fn apply(&mut self, key: &str, value: String) -> Result<(), Error> {
+    pub(crate) fn apply(&mut self, key: &str, value: String) -> Result<(), Error> {
         match key {
             "host" if !value.contains(',') => {
                 self.extra.retain(|(k, _)| k != "host");
@@ -500,7 +528,7 @@ fn is_guc_name(key: &str) -> bool {
 }
 
 // NUL and the other C0 characters (tab included) are never valid in an option value
-fn check_value(name: &str, value: &str) -> Result<(), Error> {
+pub(crate) fn check_value(name: &str, value: &str) -> Result<(), Error> {
     if value.chars().any(|c| c <= '\u{1f}') {
         return Err(invalid(&format!(
             "the value of {} contains a control character",
@@ -554,6 +582,18 @@ pub fn parse(dsn: &str) -> Result<ParsedDsn, Error> {
 }
 
 type Pairs = Vec<(String, String)>;
+
+// tokio-postgres gives every host in a URL a port, so only the text shows whether one was written
+fn spells_a_port(base: &str) -> bool {
+    let rest = base.split_once("://").map_or("", |(_, rest)| rest);
+    let rest = rest.split_once('@').map_or(rest, |(_, after)| after);
+    let authority = rest.split(['/', '?']).next().unwrap_or_default();
+    authority.split(',').any(|chunk| {
+        chunk
+            .strip_prefix('[')
+            .map_or_else(|| chunk.contains(':'), |bracketed| bracketed.contains("]:"))
+    })
+}
 
 // the URL without its query, and the query pairs decoded
 fn split_url(dsn: &str) -> Result<(&str, Pairs), Error> {

@@ -1,4 +1,5 @@
 import asyncio
+import os
 import shutil
 import subprocess  # ruff: ignore[suspicious-subprocess-import]
 import sys
@@ -312,3 +313,128 @@ def test_a_key_that_others_can_read_is_refused(certificates: Path, tmp_path: Pat
     key.write_bytes((certificates / "one.key").read_bytes())
     key.chmod(0o644)
     assert "group or world access" in connect_error(certificates / "one.crt", key)
+
+
+# every test of the environment starts from none of the developer's variables and an empty home
+@pytest.fixture
+def home(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    for name in [name for name in os.environ if name.startswith("PG")]:
+        monkeypatch.delenv(name)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    return tmp_path
+
+
+def default_passfile(home: Path) -> Path:
+    return home / "postgresql" / "pgpass.conf" if sys.platform == "win32" else home / ".pgpass"
+
+
+def write_passfile(path: Path, text: str, *, mode: int = 0o600) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    path.chmod(mode)
+    return path
+
+
+def test_only_from_libpq_env_reads_the_environment(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    write_passfile(default_passfile(home), "*:*:*:*:Zq9pw\n")
+    for name, value in (("PGHOST", "envhost"), ("PGPASSWORD", "envpw"), ("PGSSLMODE", "disable")):
+        monkeypatch.setenv(name, value)
+    for options in (ConnectOptions.from_dsn("host=h"), ConnectOptions(host="h")):
+        assert (options.host, options.password, options.sslmode) == ("h", None, None)
+    found = ConnectOptions.from_libpq_env("host=h")
+    assert (found.host, found.password, found.sslmode) == ("h", "envpw", "disable")
+
+
+@pytest.mark.usefixtures("home")
+def test_the_dsn_and_overrides_beat_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name, value in (("PGHOST", "envhost"), ("PGPORT", "6000"), ("PGUSER", "envuser"), ("PGAPPNAME", "envapp")):
+        monkeypatch.setenv(name, value)
+    found = ConnectOptions.from_libpq_env("postgresql://dsnuser@h/db", application_name="mine")
+    assert (found.host, found.port, found.user, found.application_name) == ("h", 6000, "dsnuser", "mine")
+    assert ConnectOptions.from_libpq_env("postgresql://h:5433/db").port == 5433
+    assert ConnectOptions.from_libpq_env().host == "envhost"
+    assert ConnectOptions.from_libpq_env("host=h connect_timeout=0").connect_timeout == 0
+
+
+def test_a_given_environ_replaces_the_process_environment(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PGHOST", "process")
+    write_passfile(default_passfile(home), "*:*:*:*:Zq9pw\n")
+    found = ConnectOptions.from_libpq_env(environ={"PGUSER": "u"})
+    assert (found.host, found.user, found.password) == (None, "u", None)
+
+
+@pytest.mark.parametrize("source", ["PGPASSWORD", "PGPASSFILE", "default file"])
+def test_a_password_from_the_environment_is_never_shown(
+    home: Path, monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    if source == "PGPASSWORD":
+        monkeypatch.setenv(source, "Zq9pw")
+    elif source == "PGPASSFILE":
+        monkeypatch.setenv(source, str(write_passfile(home / "elsewhere", "*:*:*:*:Zq9pw\n")))
+    else:
+        write_passfile(default_passfile(home), "*:*:*:*:Zq9pw\n")
+    options = ConnectOptions.from_libpq_env("host=127.0.0.1 port=1 user=u")
+    assert options.password == "Zq9pw"  # ruff: ignore[hardcoded-password-string]
+    assert "Zq9pw" not in repr(options)
+    broken = ConnectOptions.from_libpq_env("host=127.0.0.1 port=1 user=u", sslmode="require", sslrootcert="/x/Zq9pw")
+    for target in (options, broken):
+        with pytest.raises(InterfaceError) as caught:
+            asyncio.run(connect(target))
+        assert "Zq9pw" not in str(caught.value)
+        assert "Zq9pw" not in repr(caught.value)
+
+
+def test_the_password_file_is_matched_against_the_overridden_host(home: Path) -> None:
+    write_passfile(default_passfile(home), "dsnhost:*:*:*:wrong\nreal:*:*:*:right\n")
+    found = ConnectOptions.from_libpq_env("host=dsnhost user=u", host="real")
+    assert found.password == "right"  # ruff: ignore[hardcoded-password-string]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="libpq checks no permissions on Windows")
+def test_a_shared_password_file_is_ignored_with_a_warning(home: Path) -> None:
+    write_passfile(default_passfile(home), "*:*:*:*:Zq9pw\n", mode=0o644)
+    with pytest.warns(UserWarning, match="group or world access") as caught:
+        found = ConnectOptions.from_libpq_env("host=h user=u")
+    assert found.password is None
+    assert "Zq9pw" not in str(caught[0].message)
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [("PGSSLSNI", "0"), ("PGSERVICE", "Zq9pw"), ("PGSSLMODE", "Zq9pw"), ("PGCHANNELBINDING", "Zq9pw")],
+)
+@pytest.mark.usefixtures("home")
+def test_unusable_variables_are_named_and_not_echoed(monkeypatch: pytest.MonkeyPatch, name: str, value: str) -> None:
+    monkeypatch.setenv(name, value)
+    with pytest.raises(InterfaceError, match=name) as caught:
+        ConnectOptions.from_libpq_env("host=h")
+    assert "Zq9pw" not in str(caught.value)
+
+
+def test_a_value_that_is_not_utf8_is_refused_without_being_carried() -> None:
+    with pytest.raises(InterfaceError, match="PGPASSWORD") as caught:
+        ConnectOptions.from_libpq_env("host=h", environ={"PGPASSWORD": "Zq9pw\udcff"})
+    assert "Zq9pw" not in repr(caught.value)
+    assert caught.value.__context__ is None
+
+
+@pytest.mark.parametrize(
+    ("dsn", "environ"),
+    [
+        ("host=h password=pw", {"PGPASSWORD": "\udcff"}),
+        ("host=h password=pw", {"PGPASSFILE": "\udcff", "HOME": "\udcff", "APPDATA": "\udcff"}),
+        ("host=h", {"PGPASSWORD": "pw", "HOME": "\udcff", "APPDATA": "\udcff"}),
+        ("host=h password=pw", {"PGSSLMODE": "require", "PGREQUIRESSL": "\udcff"}),
+        ("host=h password=pw sslnegotiation=postgres", {"PGSSLNEGOTIATION": "\udcff"}),
+        ("host=h password=pw", {"PGTZ": "\udcff", "PG\udcff": "x"}),
+    ],
+)
+def test_an_unused_value_that_is_not_utf8_is_ignored(dsn: str, environ: dict[str, str]) -> None:
+    expected = "pw"
+    assert ConnectOptions.from_libpq_env(dsn, environ=environ).password == expected
+
+
+def test_a_home_that_is_not_utf8_is_refused_when_the_password_file_is_needed() -> None:
+    with pytest.raises(InterfaceError, match=r"HOME|APPDATA"):
+        ConnectOptions.from_libpq_env("host=h", environ={"HOME": "\udcff", "APPDATA": "\udcff"})
