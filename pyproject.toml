@@ -70,7 +70,7 @@ dev = [
     "rowx-sqlite==0.5.1",
     "anyio>=4.16.0",
     "maturin>=1.0,<2.0",
-    "mypy==2.4.1",
+    "mypy==2.5.0",
     "prek>=0.5.9",
     "psycopg[binary]>=3.3.6",
     "pydantic[email]>=2.11",
